@@ -4,7 +4,7 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![npm](https://img.shields.io/npm/v/dsh-one-click-update.svg)](https://www.npmjs.com/package/dsh-one-click-update)
 
-> DSH 桌面端的「一键懒人更新」入口：在 Harness Web UI 侧边栏点一下，就把**插件市场里所有已安装且可更新的插件**依次更新到位；**DSH 桌面 App** 有更新时接着打开它自带的更新流程——不用自己查版本、勾选条目，全程有进度；还在发布成熟期里、暂时不能更新的插件不会混进来，而是单独列在「等待成熟期」分类；需要马上用上新版时，打开「跳过冷静期」开关即可直接安装（逐次、可回退，只跳过这一次的发布等待）。
+> DSH 桌面端的「一键懒人更新」入口：在 Harness Web UI 侧边栏点一下，就把**插件市场里所有已安装且可更新的插件**依次更新到位；**DSH 桌面 App** 有更新时接着打开它自带的更新流程——不用自己查版本、勾选条目，全程有进度；还在发布成熟期里、暂时不能更新的插件不会混进来，而是单独列在「等待成熟期」分类；**更新失败的插件单独收进页面顶部的「更新失败」卡片**，逐行显示原因、可重试的带独立「重试」按钮，不再混在正常列表里；需要马上用上新版时，打开「跳过冷静期」开关即可直接安装（逐次、可回退，只跳过这一次的发布等待）。
 
 A one-click, zero-effort updater for the [DSH](https://github.com/deepseek-ai/deepseek-harness) desktop app. It adds a sidebar row (next to 插件 / 插件市场 / 自动化任务) that opens a page which then does the rest: every upgradable plugin installed from the plugin market is updated in series with live per-item progress, and when the desktop app itself has an update, the entry hands off to the official `window.dshDesktop.updates` flow. Plugins whose newer release is still inside the market's maturity hold are kept out of the run and listed in their own waiting category, so they never block or dilute the updates that can actually install. A **skip-the-hold switch** on that card installs a held release immediately when you really need it. No version checking, no picking items — one click, then let it run.
 
@@ -13,7 +13,7 @@ A one-click, zero-effort updater for the [DSH](https://github.com/deepseek-ai/de
 一次进入更新页 = 一次「全部更新」，顺序固定：
 
 1. **插件市场**：先读插件市场公开的 [Update API v1](https://www.npmjs.com/package/dshmarket)（`GET /dsh-market/api/v1/capabilities` 与 `GET /dsh-market/api/v1/updates/summary`），拿到所有可更新插件；再读市场面板自己的 `GET /dsh-market/updates` 做只读补充——只有它知道哪些插件的**最新版**仍在成熟期：只处于成熟期的插件根本不在 v1 summary 里，而最新版被 hold、但还有更旧成熟版本可装的插件会被 v1 列为可更新，这一类同样归入等待分类。该接口不可用时自动退回纯 v1 行为。
-2. 对每个可更新插件**串行**发 `POST /dsh-market/api/v1/updates`，然后轮询 `GET /dsh-market/api/v1/operations?operationId=…`（700ms 一次，8 分钟上限），逐行显示 `已安装版本 → 目标版本` 与状态；真正失败的插件显示插件市场返回的失败原因并可点「重试失败项」；**仍在新版本成熟期内的插件单独归入「等待成熟期」分类**——不参与本次更新、不计入可更新数量，也不是失败；卡片里显示待成熟版本和预计可更新时间，等市场放行后重新检查即可更新。只要某插件的最新版仍在成熟期，它就整体留在等待分类、不发起更新——公开的 v1 更新接口无法锁定更旧的成熟版本（会返回 409「当前最新版仍在等待期」），强行更新只会让它在排队与等待之间来回；等最新版放行后重新检查，它会自动回到可更新列表并直接更新到最新版。需要提前装这个版本时，不用再绕去插件市场面板——打开等待分类卡片上的「跳过冷静期」开关即可（见下）。
+2. 对每个可更新插件**串行**发 `POST /dsh-market/api/v1/updates`，然后轮询 `GET /dsh-market/api/v1/operations?operationId=…`（700ms 一次，8 分钟上限），逐行显示 `已安装版本 → 目标版本` 与状态；**更新失败的插件会从正常列表里移出，单独收进页面顶部的「更新失败」卡片**：每行显示插件名、版本和失败原因，可重试的行带独立「重试」按钮，卡片底部提供「重试失败项」重跑全部可重试项，不可重试的失败（如版本不兼容）只展示原因和重试入口会自动隐藏；**仍在新版本成熟期内的插件单独归入「等待成熟期」分类**——不参与本次更新、不计入可更新数量，也不是失败；卡片里显示待成熟版本和预计可更新时间，等市场放行后重新检查即可更新。只要某插件的最新版仍在成熟期，它就整体留在等待分类、不发起更新——公开的 v1 更新接口无法锁定更旧的成熟版本（会返回 409「当前最新版仍在等待期」），强行更新只会让它在排队与等待之间来回；等最新版放行后重新检查，它会自动回到可更新列表并直接更新到最新版。需要提前装这个版本时，不用再绕去插件市场面板——打开等待分类卡片上的「跳过冷静期」开关即可（见下）。
 
 **已经挂载（in-use）的插件不会被卡住**：桌面 Host 不允许在插件仍然挂载时热移除，而市场的托管更新是「先移除再安装」，所以这类插件会返回 `bundle-in-use`（原文「这个插件正在使用中，桌面端不允许现在移除」）。遇到这个失败码时，页面自动改走本插件的 `POST /dsh-one-click-update/overlay`：用桌面 Host 的 pnpm 把目标版本**覆盖安装**进 profile（不动已挂载的 loader 行），成功后同样标记「需要重启 DSH」，重启后新版本生效。若 Host 还没有这条路由（旧版插件半部尚未重启），则提示「当前 Host 还不支持覆盖安装」并直接给出「立即重启 DSH」按钮——重启后重新打开本页，它会自动走覆盖安装（也可以按提示手动 `pnpm add`）。
 
@@ -26,6 +26,8 @@ A one-click, zero-effort updater for the [DSH](https://github.com/deepseek-ai/de
 3. **让更新生效**：更新完成后，页面自己处理版本切换——只更新了客户端插件（`refreshRequired`）时自动刷新页面并提示「刷新页面后即可新建会话」（避免新旧两套 client modules 混用导致新建会话报错）；有插件的 Host 半部变了（`restartRequired`）时把「立即重启 DSH」按钮高亮（它其实一直在——平时是安静样式，随时可以点，不必等页面判定「需要重启」），一键把桌面 App 退出并重新打开。重启提醒会用 Host 的 `bootId` 记在 `localStorage` 里，**刷新页面也不会丢**；如果同时有 App 更新在跑，页面刷新会让位给 App 自带的更新流程（它自己会重启）。
 4. **DSH 桌面 App**：再读桌面端注入的 `window.dshDesktop.updates`（`status()` / `subscribe()` / `open()`）；只有确实存在新版本时页面才自动调用 `updates.open()`（检查 → 下载 → 安装 → 重启），避免每次打开都弹原生「已是最新」框。自动打开前先探一下 Host（`/dsh-market/api/v1/capabilities`，最多 5 轮、每轮 3 秒超时）：插件刚装完时 Host 还在热重载，桌面 shell 却只给「任务检查」10 秒、且失败不重试（`desktop update: task inspection timed out`），所以等 Host 能应答了再点；安装交接那一步若失败，页面把它当作可重试的 `install` 失败，安静地自动重试一次（下载包还在缓存里，5 秒后重新 `open()`，每会话最多一次）。
 5. 入口图标综合两边状态：有新版本 = 品牌色 + 呼吸圆点；正在更新 = 环形进度；出错 = 红色警示。
+
+**页面布局（社区常见的更新中心样式）**：顶部是标题 + 整体状态徽章（更新中 / 有可用更新 / 需要重启 / 有更新失败 / 全部最新等）和一行汇总数字（可更新、已更新、失败、需重启、等待成熟期，只显示非零项）；下面按重要性依次是「更新失败」卡片 →「插件市场」卡片 →「等待成熟期」卡片 →「DSH 桌面 App」卡片。每张卡片标题栏都带自己的状态徽章；插件行改成带分隔线和悬停反馈的列表，版本变化放在浅色小标签里，行状态用带色调的胶囊显示；主按钮在「重新检查 / 立即更新 / 重试失败项」之间按当前状态切换，次级操作降为描边按钮，避免一屏多个同等分量的主按钮。整体适配窄屏与 `prefers-reduced-motion`。
 
 状态映射：
 
@@ -46,8 +48,8 @@ A one-click, zero-effort updater for the [DSH](https://github.com/deepseek-ai/de
 | 跳过冷静期但 Host 没有 pnpm | 灰色 | 说明 Host 没有可用的 pnpm 上下文，并给出手动 `pnpm add … --config.minimum-release-age=0` 命令；该行保留可重试 |
 | 插件已挂载、覆盖安装成功 | 品牌色 | 「已覆盖安装 x.y.z，重启后生效」+ 「立即重启 DSH」 |
 | 插件已挂载、Host 尚未加载覆盖安装路由 | 品牌色 | 「当前 Host 还不支持覆盖安装」+ 「立即重启 DSH」（重启后重试即可） |
-| 目标版本不兼容当前 DSH | 红色警示 | 「失败：与当前 DSH 版本不兼容」，不提供重试按钮（悬停可见 Host 给出的依赖明细） |
-| 失败 | 红色警示 | 失败原因 + 重试失败项 |
+| 目标版本不兼容当前 DSH | 红色警示 | 在顶部「更新失败」卡片中显示「失败：与当前 DSH 版本不兼容」，该行不提供重试按钮，卡片底部只重试可重试项（悬停可见 Host 给出的依赖明细） |
+| 失败 | 红色警示 | 插件从正常列表移出，单独进入顶部「更新失败」卡片：每行显示失败原因 + 独立「重试」按钮，卡片底部「重试失败项」重跑全部可重试项 |
 
 更新时最常遇到的两条提示，现在都会被自动处理，不再直接显示成失败：
 
@@ -105,7 +107,7 @@ A one-click, zero-effort updater for the [DSH](https://github.com/deepseek-ai/de
 package.json        bundle 清单（dsh.bundle.patch + dsh.client）
 cordis.patch.yml    insert 本插件
 index.js            Host 半部：/dsh-one-click-update/restart（一键重启助手脚本）与 /dsh-one-click-update/overlay（已挂载插件的覆盖安装，含 DSH 兼容性预检，`force` 时放开发布年龄等待）
-client.js           浏览器半部：slot 注册 + 更新状态机 + React 组件（含等待成熟期分类与「跳过冷静期」开关）
+client.js           浏览器半部：slot 注册 + 更新状态机 + React 组件（含顶部状态汇总、独立「更新失败」卡片、等待成熟期分类与「跳过冷静期」开关）
 locale/{zh,en}.json 插件管理器里显示的标题与描述
 icon.svg            64x64 图标
 test/smoke.mjs      离线冒烟测试（mini React + 伪 fetch/桥）
@@ -137,9 +139,16 @@ npm test        # = node test/smoke.mjs && node test/host.mjs
 node --check client.js
 ```
 
-冒烟测试不依赖任何 npm 包：它用一个 mini React 与伪 `fetch` / 伪桌面桥渲染真实的 `client.js`，覆盖自动开始、串行更新、失败重试、**成熟期等待（不是失败）**、**已挂载插件回退覆盖安装（以及 Host 未加载路由时的受阻提示）**、**跳过冷静期的开关/单行/全部安装/旧 Host 退回/无 pnpm Host 的手动指引**、**不兼容当前 DSH 的本地化提示（普通与强制安装路径，且不提供重试）**、客户端更新后的自动刷新、**常驻重启按钮（空闲时的安静样式与请求）**、无插件市场、无桌面桥，以及最新版仍在成熟期的插件独立成类且不参与更新（即使 v1 把它列为可更新）、旧市场没有面板接口时退回纯 v1 视图、App 状态晚到（慢 `updates.status()`）仍会自动打开更新、**更新记录因市场重载丢失（已装/未装两种）**、**锁被其他操作占用（POST 409 与操作结果两条路径）**等路径，以及**安装交接超时后的自动重试**、**Host 尚在热重载时先探测再打开**等路径（164 项断言）。`test/host.mjs` 用假的 `ctx` / request / response 覆盖 macOS / Windows / Linux 的重启脚本、非桌面 Host 的 501、外站 Origin 的 403、重复重启的 409、覆盖安装的参数/版本/依赖/成熟期/落盘校验与并发 409、**DSH 兼容性语义（semver、engines.dsh / peerDependencies、workspace 协议、豁免、Host 版本发现）与不兼容 409 预检（含豁免放行、清单读取失败放行）**，以及**强制覆盖安装的 argv（`--config.minimum-release-age=0`）与响应标记**、两条路由的注册与清理（126 项断言）。
+冒烟测试不依赖任何 npm 包：它用一个 mini React 与伪 `fetch` / 伪桌面桥渲染真实的 `client.js`，覆盖自动开始、串行更新、失败重试、**失败项单独进入顶部「更新失败」卡片（含行内重试按钮、卡片排序与不可重试场景）**、**成熟期等待（不是失败）**、**已挂载插件回退覆盖安装（以及 Host 未加载路由时的受阻提示）**、**跳过冷静期的开关/单行/全部安装/旧 Host 退回/无 pnpm Host 的手动指引**、**不兼容当前 DSH 的本地化提示（普通与强制安装路径，且不提供重试）**、客户端更新后的自动刷新、**常驻重启按钮（空闲时的安静样式与请求）**、无插件市场、无桌面桥，以及最新版仍在成熟期的插件独立成类且不参与更新（即使 v1 把它列为可更新）、旧市场没有面板接口时退回纯 v1 视图、App 状态晚到（慢 `updates.status()`）仍会自动打开更新、**更新记录因市场重载丢失（已装/未装两种）**、**锁被其他操作占用（POST 409 与操作结果两条路径）**等路径，以及**安装交接超时后的自动重试**、**Host 尚在热重载时先探测再打开**等路径（169 项断言）。`test/host.mjs` 用假的 `ctx` / request / response 覆盖 macOS / Windows / Linux 的重启脚本、非桌面 Host 的 501、外站 Origin 的 403、重复重启的 409、覆盖安装的参数/版本/依赖/成熟期/落盘校验与并发 409、**DSH 兼容性语义（semver、engines.dsh / peerDependencies、workspace 协议、豁免、Host 版本发现）与不兼容 409 预检（含豁免放行、清单读取失败放行）**，以及**强制覆盖安装的 argv（`--config.minimum-release-age=0`）与响应标记**、两条路由的注册与清理（126 项断言）。
 
 ## 更新说明
+
+### 0.8.0
+
+- 新增：**更新失败的插件单独成区**。失败（含取消/回滚）的插件不再混在「插件市场」列表里，而是从正常列表移出，收进页面顶部的「更新失败」卡片；每行显示插件名、版本与失败原因，可重试的行带独立「重试」按钮，卡片底部「重试失败项」只重跑可重试项；版本不兼容等不可重试的失败只展示原因，不出现重试按钮。
+- 修复：重试某一行时该行留在「更新失败」卡片里显示「正在更新…」，卡片不会在点击后突然消失或让焦点丢失；部分重试的进度只按本次重试的插件计算（不会把之前失败的条目算进分母）。只要还有失败项，页面在部分成功更新后不会自动刷新，避免把剩下的失败列表和重试入口一起刷掉；重试入口与「跳过冷静期」的强制安装互斥；失败状态也会反映到侧边栏图标。
+- 改进：**整个插件页按社区常见的更新中心样式重做**。页头新增整体状态徽章与一行汇总数字（可更新 / 已更新 / 失败 / 需重启 / 等待成熟期）；「更新失败」「插件市场」「等待成熟期」「DSH 桌面 App」每张卡片都有标题栏状态徽章；插件行改为带分隔线与悬停反馈的列表，版本变化放在浅色小标签里，行状态用带色调的胶囊显示；主操作按钮随状态在「重新检查 / 立即更新 / 重试失败项」之间切换，次级按钮改为描边样式；补齐键盘焦点轮廓、窄屏布局与 `prefers-reduced-motion`。
+- 测试：`test/smoke.mjs` 新增失败卡片结构、排序、文案与不可重试场景的断言，共 169 项断言；`test/host.mjs` 保持 126 项断言。
 
 ### 0.7.0
 

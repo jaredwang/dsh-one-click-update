@@ -67,6 +67,37 @@ window.__ModuleLoader__.load({
 				"page.status": "当前状态",
 				"section.plugins": "插件市场",
 				"section.app": "DSH 桌面 App",
+				"page.badge.updating": "更新中",
+				"page.badge.checking": "正在检查",
+				"page.badge.available": "有可用更新",
+				"page.badge.restart": "需要重启",
+				"page.badge.failed": "有更新失败",
+				"page.badge.error": "检查失败",
+				"page.badge.idle": "全部最新",
+				"page.badge.unsupported": "插件市场不可用",
+				"stats.updates": "可更新",
+				"stats.done": "已更新",
+				"stats.failed": "失败",
+				"stats.blocked": "需重启",
+				"stats.held": "等待成熟期",
+				"section.failed": "更新失败",
+				"failed.meta": "{count} 个插件未能更新",
+				"failed.hint": "这些插件没能完成更新，已单独列在这里；可重试的插件会带重试按钮，也可以重新检查后再试。",
+				"failed.retryOne": "重试",
+				"plugins.badge.updating": "更新中",
+				"plugins.badge.checking": "正在检查",
+				"plugins.badge.restart": "需要重启",
+				"plugins.badge.failed": "有失败",
+				"plugins.badge.available": "可更新",
+				"plugins.badge.idle": "已是最新",
+				"plugins.badge.error": "检查失败",
+				"plugins.badge.unsupported": "不可用",
+				"app.badge.updating": "更新中",
+				"app.badge.available": "有更新",
+				"app.badge.idle": "已是最新",
+				"app.badge.checking": "正在检查",
+				"app.badge.error": "更新失败",
+				"app.badge.unsupported": "不可用",
 
 				"plugins.checking": "正在检查插件更新…",
 				"plugins.checked": "已检查 {checked} 个已安装插件",
@@ -168,6 +199,37 @@ window.__ModuleLoader__.load({
 				"page.status": "Status",
 				"section.plugins": "Plugins",
 				"section.app": "DSH desktop app",
+				"page.badge.updating": "Updating",
+				"page.badge.checking": "Checking",
+				"page.badge.available": "Updates available",
+				"page.badge.restart": "Restart needed",
+				"page.badge.failed": "Some updates failed",
+				"page.badge.error": "Check failed",
+				"page.badge.idle": "Up to date",
+				"page.badge.unsupported": "Market unavailable",
+				"stats.updates": "available",
+				"stats.done": "updated",
+				"stats.failed": "failed",
+				"stats.blocked": "need restart",
+				"stats.held": "on hold",
+				"section.failed": "Failed updates",
+				"failed.meta": "{count} failed to update",
+				"failed.hint": "These plugins did not finish updating and are listed separately. Retryable ones offer a retry button; you can also check again.",
+				"failed.retryOne": "Retry",
+				"plugins.badge.updating": "Updating",
+				"plugins.badge.checking": "Checking",
+				"plugins.badge.restart": "Restart needed",
+				"plugins.badge.failed": "Failed",
+				"plugins.badge.available": "Update available",
+				"plugins.badge.idle": "Up to date",
+				"plugins.badge.error": "Check failed",
+				"plugins.badge.unsupported": "Unavailable",
+				"app.badge.updating": "Updating",
+				"app.badge.available": "Update available",
+				"app.badge.idle": "Up to date",
+				"app.badge.checking": "Checking",
+				"app.badge.error": "Update failed",
+				"app.badge.unsupported": "Unavailable",
 
 				"plugins.checking": "Checking plugin updates…",
 				"plugins.checked": "{checked} installed plugins checked",
@@ -375,6 +437,8 @@ window.__ModuleLoader__.load({
 				/** The plugin the Host is currently installing over (see OVERLAY_API). */
 				overlay: void 0,
 				results: {},
+				/** Names of the plugins in the run that is currently active. */
+				runNames: void 0,
 				percent: void 0,
 				restartRequired: false,
 				/** The page itself is stale: refresh it before opening a new session. */
@@ -1117,7 +1181,7 @@ window.__ModuleLoader__.load({
 
 		/** Update plugins one at a time, keeping the visible list in sync. */
 		async function runPluginUpdates(onlyNames) {
-			if (state.market.running) return;
+			if (state.market.running || state.market.forcing !== void 0) return;
 			if (state.market.status !== "ready") await checkPlugins(false);
 			if (state.market.status !== "ready") {
 				patchMarket({ finished: true });
@@ -1137,10 +1201,24 @@ window.__ModuleLoader__.load({
 			// API for the rest of the run — keep it last.
 			const ordered = [...chosen].sort((a, b) => (a.name === "dshmarket" ? 1 : 0) - (b.name === "dshmarket" ? 1 : 0));
 			const results = { ...state.market.results };
-			for (const pkg of ordered) delete results[pkg.name];
+			for (const pkg of ordered) {
+				// A retried row stays in the failed card as "updating" until its
+				// outcome arrives, so the card does not vanish under the pointer.
+				if (onlyNames !== void 0) results[pkg.name] = { status: "pending", retrying: true };
+				else delete results[pkg.name];
+			}
 			let restartRequired = state.market.restartRequired === true;
 			let refreshRequired = false;
-			patchMarket({ running: true, finished: false, current: ordered[0].name, results, percent: 0, restartRequired: false, refreshRequired: false });
+			patchMarket({
+				running: true,
+				finished: false,
+				current: ordered[0].name,
+				results,
+				runNames: ordered.map((pkg) => pkg.name),
+				percent: 0,
+				restartRequired: false,
+				refreshRequired: false
+			});
 			for (const pkg of ordered) {
 				patchMarket({ current: pkg.name, percent: 0 });
 				let outcome;
@@ -1170,6 +1248,7 @@ window.__ModuleLoader__.load({
 				running: false,
 				finished: true,
 				current: void 0,
+				runNames: void 0,
 				waiting: void 0,
 				percent: void 0,
 				restartRequired,
@@ -1438,11 +1517,12 @@ window.__ModuleLoader__.load({
 			const held = market.held.length;
 			if (market.running) {
 				if (market.waiting !== void 0) return t("plugins.waiting");
-				const done = Object.keys(market.results).filter((name) => market.results[name].status !== "pending").length;
-				const total = market.packages.filter((pkg) => {
-					const result = market.results[pkg.name];
-					return result === void 0 || result.status !== "pending";
+				const names = Array.isArray(market.runNames) ? market.runNames : Object.keys(market.results);
+				const done = names.filter((name) => {
+					const result = market.results[name];
+					return result !== void 0 && result.status !== "pending";
 				}).length;
+				const total = names.length;
 				return t("plugins.running", { name: market.current === void 0 ? "" : market.current, done, total });
 			}
 			if (market.status === "unsupported") return t("plugins.unsupported");
@@ -1456,7 +1536,7 @@ window.__ModuleLoader__.load({
 					// The auto-run still finished: a pure hold is not "up to date".
 					return held > 0 ? t("plugins.heldOnly", { held }) : t("plugins.none");
 				}
-				const failed = results.filter((result) => result.status === "failed").length;
+				const failed = results.filter(isFailureResult).length;
 				const pending = results.filter((result) => result.status === "pending").length;
 				const blocked = results.filter((result) => result.status === "blocked").length;
 				// An overlay install is a success that leaves the app restart-pending,
@@ -1489,6 +1569,7 @@ window.__ModuleLoader__.load({
 			const market = snapshot.market;
 			if (app.phase === "error" || market.status === "error" || market.restartError !== void 0) return "error";
 			if (market.running || market.restarting === true || market.refreshing === true || app.pending || BUSY_PHASES[app.phase] === true) return "active";
+			if (failedRowsOf(market).some((row) => isFailureResult(row.result))) return "error";
 			if (market.restartRequired === true) return "available";
 			if (market.updatable > 0 || app.phase === "available" || app.phase === "ready") return "available";
 			return "idle";
@@ -1650,13 +1731,18 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		/** One row per upgradable plugin, with its own state. Held rows live elsewhere. */
+		/**
+		 * One row per upgradable plugin, with its own state. Held rows and failed
+		 * rows live in their own sections.
+		 */
 		function PluginRows(props) {
 			const market = props.market;
 			const t = props.t;
 			const rows = market.packages.filter((pkg) => {
 				const result = market.results[pkg.name];
-				return result === void 0 || result.status !== "pending";
+				if (result === void 0) return true;
+				if (result.status === "pending") return false;
+				return result.status !== "failed" && result.status !== "cancelled" && result.status !== "rolled";
 			});
 			if (rows.length === 0) return null;
 			return h(
@@ -1694,23 +1780,6 @@ window.__ModuleLoader__.load({
 							stateText = t("plugins.blocked");
 							stateTitle = result.error;
 							tone = "warn";
-						} else if (result.status === "failed") {
-							const reason = result.code === "incompatible-version"
-								? t("plugins.incompatible")
-								: typeof result.reasonKey === "string"
-									? t(result.reasonKey)
-									: result.error === void 0
-										? "?"
-										: result.error;
-							stateText = t("plugins.failed", { reason });
-							stateTitle = result.error;
-							tone = "error";
-						} else if (result.status === "cancelled") {
-							stateText = t("plugins.cancelled");
-							tone = "error";
-						} else if (result.status === "rolled") {
-							stateText = t("plugins.rolled");
-							tone = "error";
 						}
 					}
 					return h(
@@ -1735,6 +1804,148 @@ window.__ModuleLoader__.load({
 						h("span", { className: "dsh-ocu-row-state", title: stateTitle }, tone === "active" ? Spinner() : null, h("span", null, stateText))
 					);
 				})
+			);
+		}
+
+		/** Sentence shown for a failed / cancelled / rolled update. */
+		function failureReasonText(result, t) {
+			if (result.status === "failed") {
+				const reason = result.code === "incompatible-version"
+					? t("plugins.incompatible")
+					: typeof result.reasonKey === "string"
+						? t(result.reasonKey)
+						: result.error === void 0
+							? "?"
+							: result.error;
+				return t("plugins.failed", { reason });
+			}
+			return result.status === "cancelled" ? t("plugins.cancelled") : t("plugins.rolled");
+		}
+
+		/** Packages whose update ended in a failure, cancellation or rollback. */
+		function isFailureResult(result) {
+			return result.status === "failed" || result.status === "cancelled" || result.status === "rolled";
+		}
+
+		/** Packages shown in the failed card, including rows being retried right now. */
+		function failedRowsOf(market) {
+			const rows = [];
+			for (const pkg of market.packages) {
+				const result = market.results[pkg.name];
+				if (result === void 0) continue;
+				const retrying = result.status === "pending" && result.retrying === true;
+				if (!isFailureResult(result) && !retrying) continue;
+				rows.push({
+					pkg,
+					result,
+					retrying,
+					retryable: result.status === "failed" && result.retryable !== false
+				});
+			}
+			return rows;
+		}
+
+		/**
+		 * Failed updates, moved out of the plugin list into their own card: the
+		 * reason is shown in full and each retryable row can be retried on its own.
+		 */
+		function FailedRows(props) {
+			const rows = props.rows;
+			const t = props.t;
+			const busy = props.busy === true;
+			if (rows.length === 0) return null;
+			return h(
+				"ul",
+				{ className: "dsh-ocu-rows dsh-ocu-rows-failed" },
+				rows.map(({ pkg, result, retrying, retryable }) => {
+					const target = pkg.targetVersion === void 0 ? pkg.latestVersion : pkg.targetVersion;
+					const detail = typeof result.error === "string" && result.error.length > 0 ? result.error : void 0;
+					return h(
+						"li",
+						{ className: "dsh-ocu-row dsh-ocu-row-failed", "data-tone": retrying ? "active" : "error", key: pkg.name, title: retrying ? void 0 : detail },
+						h("span", { className: "dsh-ocu-row-icon", "aria-hidden": "true" }, retrying ? Spinner() : h(WarningIcon, { size: 14 })),
+						h(
+							"span",
+							{ className: "dsh-ocu-row-main dsh-ocu-row-failed-main" },
+							h(
+								"span",
+								{ className: "dsh-ocu-row-title" },
+								h("code", { className: "dsh-ocu-row-name" }, pkg.name),
+								h(
+									"span",
+									{ className: "dsh-ocu-row-versions" },
+									h("span", { className: "dsh-ocu-version" }, pkg.installedVersion),
+									h("span", { className: "dsh-ocu-arrow", "aria-hidden": "true" }, "\u2192"),
+									h("span", { className: "dsh-ocu-version dsh-ocu-version-new" }, target)
+								)
+							),
+							h(
+								"span",
+								{ className: retrying ? "dsh-ocu-row-pending" : "dsh-ocu-row-error", title: retrying ? void 0 : detail },
+								retrying ? t("plugins.updating") : failureReasonText(result, t)
+							)
+						),
+						retryable && !retrying
+							? h(
+								"button",
+								{
+									type: "button",
+									className: "dsh-ocu-row-retry",
+									onClick: () => void runPluginUpdates([pkg.name]),
+									"aria-label": t("failed.retryOne") + " " + pkg.name,
+									"aria-disabled": busy ? "true" : void 0,
+									disabled: busy
+								},
+								t("failed.retryOne")
+							)
+							: null
+					);
+				})
+			);
+		}
+
+		function FailedSection(props) {
+			const market = props.market;
+			const t = props.t;
+			const rows = failedRowsOf(market);
+			if (rows.length === 0) return null;
+			const retryableNames = rows.filter((row) => row.retryable).map((row) => row.pkg.name);
+			const busy = market.running === true || market.forcing !== void 0;
+			const disabled = busy || market.restarting === true;
+			return h(
+				"section",
+				{ className: "dsh-ocu-card dsh-ocu-card-failed", "data-tone": "error", "aria-busy": busy ? "true" : void 0 },
+				h(
+					"div",
+					{ className: "dsh-ocu-card-head" },
+					h(
+						"h2",
+						{ className: "dsh-ocu-card-title" },
+						h("span", { className: "dsh-ocu-card-title-icon", "aria-hidden": "true" }, h(WarningIcon, { size: 15 })),
+						h("span", null, t("section.failed"))
+					),
+					h("span", { className: "dsh-ocu-card-meta" }, t("failed.meta", { count: rows.length }))
+				),
+				h(FailedRows, { rows, t, busy: disabled }),
+				h("p", { className: "dsh-ocu-card-foot" }, t("failed.hint")),
+				retryableNames.length > 0
+					? h(
+						"div",
+						{ className: "dsh-ocu-card-actions" },
+						h(
+							"button",
+							{
+								type: "button",
+								className: "dsh-ocu-primary dsh-ocu-primary-danger",
+								onClick: () => void runPluginUpdates(retryableNames),
+								"data-busy": busy ? "true" : void 0,
+								"aria-disabled": disabled ? "true" : void 0,
+								disabled
+							},
+							busy ? t("plugins.busy") : t("plugins.retry")
+						)
+					)
+					: null
 			);
 		}
 
@@ -1922,10 +2133,9 @@ window.__ModuleLoader__.load({
 			const t = props.t;
 			const busy = market.running;
 			const results = Object.values(market.results);
-			const failedNames = Object.keys(market.results).filter((name) => {
-				const result = market.results[name];
-				return result.status === "failed" && result.retryable !== false;
-			});
+			const failedCount = results.filter((result) => {
+				return result.status === "failed" || result.status === "cancelled" || result.status === "rolled";
+			}).length;
 			const succeeded = results.filter((result) => result.status === "done").length;
 			// Held packages are shown by HeldSection, never among the updatable rows.
 			const visibleRows = market.packages.filter((pkg) => {
@@ -1944,10 +2154,7 @@ window.__ModuleLoader__.load({
 			let actionLabel = t("plugins.action");
 			let action = () => void runPluginUpdates(void 0);
 			if (busy) actionLabel = t("plugins.busy");
-			else if (market.finished && failedNames.length > 0) {
-				actionLabel = t("plugins.retry");
-				action = () => void runPluginUpdates(failedNames);
-			} else if (market.finished) {
+			else if (market.finished) {
 				actionLabel = t("plugins.recheck");
 				action = () => {
 					patchMarket({
@@ -1977,11 +2184,17 @@ window.__ModuleLoader__.load({
 			if (market.restartError === "manual") notes.push(t("plugins.restartManual"));
 			else if (market.restartError === "stale") notes.push(t("plugins.restartStale"));
 			else if (market.restartError !== void 0) notes.push(t("plugins.restartFailed", { reason: market.restartError }));
-			const total = visibleRows.length;
-			const done = Object.keys(market.results).filter((name) => {
-				const result = market.results[name];
-				return result.status !== "pending" && visibleRows.some((pkg) => pkg.name === name);
-			}).length;
+			const runNames = busy && Array.isArray(market.runNames) ? market.runNames : void 0;
+			const total = runNames === void 0 ? visibleRows.length : runNames.length;
+			const done = runNames === void 0
+				? Object.keys(market.results).filter((name) => {
+					const result = market.results[name];
+					return result.status !== "pending" && visibleRows.some((pkg) => pkg.name === name);
+				}).length
+				: runNames.filter((name) => {
+					const result = market.results[name];
+					return result !== void 0 && result.status !== "pending";
+				}).length;
 			const overall = busy && total > 0
 				? ((done + (market.percent === void 0 ? 0 : market.percent) / 100) / total) * 100
 				: 0;
@@ -1989,6 +2202,30 @@ window.__ModuleLoader__.load({
 			if (market.status === "error" || market.restartError !== void 0) tone = "error";
 			else if (busy || restarting || refreshing) tone = "active";
 			else if (restartNeeded) tone = "warn";
+			let badgeTone = "idle";
+			let badgeKey = "plugins.badge.idle";
+			if (market.status === "error" || market.restartError !== void 0) {
+				badgeTone = "error";
+				badgeKey = "plugins.badge.error";
+			} else if (busy || restarting || refreshing) {
+				badgeTone = "active";
+				badgeKey = "plugins.badge.updating";
+			} else if (restartNeeded) {
+				badgeTone = "warn";
+				badgeKey = "plugins.badge.restart";
+			} else if (failedCount > 0) {
+				badgeTone = "error";
+				badgeKey = "plugins.badge.failed";
+			} else if (market.status === "unsupported") {
+				badgeTone = "idle";
+				badgeKey = "plugins.badge.unsupported";
+			} else if (market.status === "unknown" || market.status === "checking") {
+				badgeTone = "active";
+				badgeKey = "plugins.badge.checking";
+			} else if (market.updatable > 0) {
+				badgeTone = "available";
+				badgeKey = "plugins.badge.available";
+			}
 			return h(
 				"section",
 				{ className: "dsh-ocu-card", "data-tone": tone },
@@ -1996,7 +2233,12 @@ window.__ModuleLoader__.load({
 					"div",
 					{ className: "dsh-ocu-card-head" },
 					h("h2", { className: "dsh-ocu-card-title" }, t("section.plugins")),
-					market.status === "ready" ? h("span", { className: "dsh-ocu-card-meta" }, t("plugins.checked", { checked: market.checked })) : null
+					h(
+						"span",
+						{ className: "dsh-ocu-card-tools" },
+						h("span", { className: "dsh-ocu-pill", "data-tone": badgeTone }, t(badgeKey)),
+						market.status === "ready" ? h("span", { className: "dsh-ocu-card-meta" }, t("plugins.checked", { checked: market.checked })) : null
+					)
 				),
 				h(
 					"div",
@@ -2064,6 +2306,25 @@ window.__ModuleLoader__.load({
 			const showBar = app.phase === "downloading" || app.phase === "verifying";
 			const showFailure = app.phase === "error" && app.failure !== void 0;
 			const label = busy ? t("app.busy") : app.phase === "error" ? t("app.retry") : t("app.action");
+			let badgeTone = "idle";
+			let badgeKey = "app.badge.idle";
+			if (!app.supported) {
+				badgeTone = "idle";
+				badgeKey = "app.badge.unsupported";
+			} else if (!app.ready) {
+				badgeTone = "idle";
+				badgeKey = "app.badge.checking";
+			} else if (app.phase === "error") {
+				badgeTone = "error";
+				badgeKey = "app.badge.error";
+			} else if (busy) {
+				badgeTone = "active";
+				badgeKey = "app.badge.updating";
+			} else if (app.phase === "available" || app.phase === "ready") {
+				badgeTone = "available";
+				badgeKey = "app.badge.available";
+			}
+			const actionPrimary = app.phase === "available" || app.phase === "ready" || app.phase === "error";
 			return h(
 				"section",
 				{ className: "dsh-ocu-card", "data-tone": app.phase === "error" ? "error" : busy ? "active" : "idle" },
@@ -2071,9 +2332,14 @@ window.__ModuleLoader__.load({
 					"div",
 					{ className: "dsh-ocu-card-head" },
 					h("h2", { className: "dsh-ocu-card-title" }, t("section.app")),
-					app.version !== void 0 && app.phase !== "idle" && app.phase !== "error"
-						? h("span", { className: "dsh-ocu-card-meta" }, app.version)
-						: null
+					h(
+						"span",
+						{ className: "dsh-ocu-card-tools" },
+						h("span", { className: "dsh-ocu-pill", "data-tone": badgeTone }, t(badgeKey)),
+						app.version !== void 0 && app.phase !== "idle" && app.phase !== "error"
+							? h("span", { className: "dsh-ocu-card-meta" }, app.version)
+							: null
+					)
 				),
 				h(
 					"div",
@@ -2091,7 +2357,7 @@ window.__ModuleLoader__.load({
 						"button",
 						{
 							type: "button",
-							className: "dsh-ocu-primary dsh-ocu-primary-quiet",
+							className: actionPrimary ? "dsh-ocu-primary" : "dsh-ocu-primary dsh-ocu-primary-quiet",
 							onClick: requestAppUpdate,
 							"data-busy": busy ? "true" : void 0,
 							"aria-disabled": busy || !app.supported ? "true" : void 0,
@@ -2113,6 +2379,43 @@ window.__ModuleLoader__.load({
 			const snapshot = useSnapshot();
 			const t = props.t;
 			const market = snapshot.market;
+			const results = Object.values(market.results);
+			const failedCount = failedRowsOf(market).length;
+			const doneCount = results.filter((result) => result.status === "done").length;
+			const blockedCount = results.filter((result) => result.status === "blocked").length;
+			const heldCount = heldRowsOf(market).length;
+			const availableCount = market.status === "ready" && !market.finished && !market.running ? market.updatable : 0;
+			const appBusy = snapshot.app.pending === true || BUSY_PHASES[snapshot.app.phase] === true;
+			let badgeTone = "idle";
+			let badgeKey = "page.badge.idle";
+			if (market.status === "unknown" || market.status === "checking") {
+				badgeTone = "active";
+				badgeKey = "page.badge.checking";
+			} else if (market.running || market.restarting === true || market.refreshing === true || appBusy) {
+				badgeTone = "active";
+				badgeKey = "page.badge.updating";
+			} else if (market.status === "error" || market.restartError !== void 0 || snapshot.app.phase === "error") {
+				badgeTone = "error";
+				badgeKey = "page.badge.error";
+			} else if (failedCount > 0) {
+				badgeTone = "error";
+				badgeKey = "page.badge.failed";
+			} else if (market.restartRequired === true) {
+				badgeTone = "warn";
+				badgeKey = "page.badge.restart";
+			} else if (market.updatable > 0 || snapshot.app.phase === "available" || snapshot.app.phase === "ready") {
+				badgeTone = "available";
+				badgeKey = "page.badge.available";
+			} else if (market.status === "unsupported") {
+				badgeTone = "idle";
+				badgeKey = "page.badge.unsupported";
+			}
+			const stats = [];
+			if (availableCount > 0) stats.push({ key: "stats.updates", value: availableCount, tone: "available" });
+			if (doneCount > 0) stats.push({ key: "stats.done", value: doneCount, tone: "done" });
+			if (failedCount > 0) stats.push({ key: "stats.failed", value: failedCount, tone: "error" });
+			if (blockedCount > 0) stats.push({ key: "stats.blocked", value: blockedCount, tone: "warn" });
+			if (heldCount > 0) stats.push({ key: "stats.held", value: heldCount, tone: "pending" });
 
 			React.useEffect(() => {
 				panelOpen = true;
@@ -2141,6 +2444,9 @@ window.__ModuleLoader__.load({
 				if (autoRefreshStarted) return;
 				if (!market.finished || market.running) return;
 				if (market.restartRequired === true) return;
+				// Keep the page around while failures remain so the failed card
+				// (and its retry buttons) is not wiped out by an automatic reload.
+				if (failedCount > 0) return;
 				// The app updater ends with its own restart (and owns a native
 				// window): don't race it with a page reload. The panel keeps the
 				// 「刷新页面」 button for the case where that update is declined.
@@ -2149,7 +2455,7 @@ window.__ModuleLoader__.load({
 				if (Object.values(market.results).every((result) => result.status !== "done")) return;
 				autoRefreshStarted = true;
 				scheduleRefresh();
-			}, [market.finished, market.running, market.restartRequired, snapshot.app.phase, snapshot.app.pending]);
+			}, [market.finished, market.running, market.restartRequired, snapshot.app.phase, snapshot.app.pending, failedCount]);
 
 			return h(
 				"div",
@@ -2157,9 +2463,29 @@ window.__ModuleLoader__.load({
 				h(
 					"header",
 					{ className: "dsh-ocu-page-head" },
-					h("h1", { className: "dsh-ocu-page-title" }, t("page.title")),
-					h("p", { className: "dsh-ocu-page-desc" }, t("page.desc"))
+					h(
+						"div",
+						{ className: "dsh-ocu-page-head-row" },
+						h("h1", { className: "dsh-ocu-page-title" }, t("page.title")),
+						h("span", { className: "dsh-ocu-pill", "data-tone": badgeTone, "aria-live": "polite" }, t(badgeKey))
+					),
+					h("p", { className: "dsh-ocu-page-desc" }, t("page.desc")),
+					stats.length > 0
+						? h(
+							"div",
+							{ className: "dsh-ocu-stats" },
+							stats.map((stat) =>
+								h(
+									"span",
+									{ className: "dsh-ocu-stat", "data-tone": stat.tone, key: stat.key },
+									h("span", { className: "dsh-ocu-stat-value" }, String(stat.value)),
+									h("span", { className: "dsh-ocu-stat-label" }, t(stat.key))
+								)
+							)
+						)
+						: null
 				),
+				h(FailedSection, { market, t }),
 				h(PluginSection, { market, t }),
 				h(HeldSection, { market, t }),
 				h(AppSection, { app: snapshot.app, t })
@@ -2179,68 +2505,106 @@ window.__ModuleLoader__.load({
 			".dsh-ocu-spinner{display:inline-flex;align-items:center;color:var(--dsw-alias-brand-primary,#3b6ef6)}",
 			"@keyframes dsh-ocu-rotate{to{transform:rotate(360deg)}}",
 			"@keyframes dsh-ocu-breathe{0%,100%{opacity:.45}50%{opacity:1}}",
-			".dsh-ocu-page{box-sizing:border-box;width:100%;height:100%;overflow:auto;padding:40px 40px 48px;color:var(--dsw-alias-label-primary,#1c1c1e);display:flex;flex-direction:column;gap:14px}",
-			".dsh-ocu-page-head{max-width:760px;width:100%;margin:0 auto 8px}",
-			".dsh-ocu-page-title{margin:0 0 6px;font-size:20px;line-height:1.3;font-weight:600;letter-spacing:-.01em}",
-			".dsh-ocu-page-desc{margin:0;font-size:13px;line-height:1.6;color:var(--dsw-alias-label-secondary,#6b6b70)}",
-			".dsh-ocu-card{box-sizing:border-box;max-width:760px;width:100%;margin:0 auto;padding:18px 20px;border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));border-radius:var(--dsw-radius-md,10px);background:var(--dsw-alias-bg-elevated,#fff);display:flex;flex-direction:column;gap:10px}",
+			".dsh-ocu-page{box-sizing:border-box;width:100%;height:100%;overflow:auto;padding:32px 32px 56px;color:var(--dsw-alias-label-primary,#1c1c1e);display:flex;flex-direction:column;gap:14px}",
+			".dsh-ocu-page-head{max-width:760px;width:100%;margin:0 auto 4px}",
+			".dsh-ocu-page-head-row{display:flex;align-items:center;flex-wrap:wrap;gap:10px}",
+			".dsh-ocu-page-title{margin:0;font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.015em}",
+			".dsh-ocu-page-desc{margin:6px 0 0;font-size:13px;line-height:1.6;color:var(--dsw-alias-label-secondary,#6b6b70)}",
+			".dsh-ocu-stats{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}",
+			".dsh-ocu-stat{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));background:var(--dsw-alias-bg-elevated,#fff);font-size:12px;line-height:1.4;white-space:nowrap}",
+			".dsh-ocu-stat-value{font-weight:650;font-variant-numeric:tabular-nums}",
+			".dsh-ocu-stat-label{color:var(--dsw-alias-label-secondary,#6b6b70)}",
+			'.dsh-ocu-stat[data-tone="available"] .dsh-ocu-stat-value{color:var(--dsw-alias-brand-primary,#3b6ef6)}',
+			'.dsh-ocu-stat[data-tone="done"] .dsh-ocu-stat-value{color:var(--dsw-alias-state-success-primary,#2f9e5f)}',
+			'.dsh-ocu-stat[data-tone="error"] .dsh-ocu-stat-value{color:var(--dsw-alias-state-error-primary,#d64545)}',
+			'.dsh-ocu-stat[data-tone="warn"] .dsh-ocu-stat-value,.dsh-ocu-stat[data-tone="pending"] .dsh-ocu-stat-value{color:var(--dsw-alias-state-warning-primary,#b07d1a)}',
+			".dsh-ocu-pill{display:inline-flex;align-items:center;height:22px;padding:0 9px;border-radius:999px;border:1px solid transparent;font-size:11.5px;font-weight:600;line-height:1;white-space:nowrap;color:var(--dsw-alias-label-secondary,#6b6b70);background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.06))}",
+			'.dsh-ocu-pill[data-tone="active"],.dsh-ocu-pill[data-tone="available"]{color:var(--dsw-alias-brand-primary,#3b6ef6);background:color-mix(in srgb,var(--dsw-alias-brand-primary,#3b6ef6) 12%,transparent)}',
+			'.dsh-ocu-pill[data-tone="warn"]{color:var(--dsw-alias-state-warning-primary,#b07d1a);background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b07d1a) 14%,transparent)}',
+			'.dsh-ocu-pill[data-tone="error"]{color:var(--dsw-alias-state-error-primary,#d64545);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 12%,transparent)}',
+			'.dsh-ocu-pill[data-tone="idle"]{border-color:var(--dsw-alias-border-l2,rgba(0,0,0,.1))}',
+			".dsh-ocu-card{box-sizing:border-box;max-width:760px;width:100%;margin:0 auto;padding:18px 20px;border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));border-radius:var(--dsw-radius-md,12px);background:var(--dsw-alias-bg-elevated,#fff);display:flex;flex-direction:column;gap:12px}",
 			'.dsh-ocu-card[data-tone="error"]{border-color:var(--dsw-alias-state-error-primary,#d64545)}',
-			".dsh-ocu-card-head{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:8px 12px}",
-			".dsh-ocu-card-title{margin:0;font-size:14px;font-weight:600}",
+			'.dsh-ocu-card[data-tone="warn"]{border-color:var(--dsw-alias-state-warning-primary,#b07d1a)}',
+			".dsh-ocu-card-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 12px}",
+			".dsh-ocu-card-title{margin:0;display:inline-flex;align-items:center;gap:6px;font-size:14px;font-weight:600;line-height:1.4}",
+			".dsh-ocu-card-title-icon{display:inline-flex;color:var(--dsw-alias-state-error-primary,#d64545)}",
+			".dsh-ocu-card-tools{display:inline-flex;align-items:center;gap:8px;margin-left:auto}",
 			".dsh-ocu-card-meta{font-size:12px;color:var(--dsw-alias-label-secondary,#6b6b70)}",
 			".dsh-ocu-card-row{display:flex;align-items:baseline;gap:14px;font-size:13px}",
 			".dsh-ocu-card-label{flex:0 0 72px;color:var(--dsw-alias-label-secondary,#6b6b70)}",
 			".dsh-ocu-card-value{flex:1 1 auto;line-height:1.6;word-break:break-word}",
 			'.dsh-ocu-card[data-tone="error"] .dsh-ocu-card-value{color:var(--dsw-alias-state-error-primary,#d64545)}',
+			'.dsh-ocu-card[data-tone="warn"] .dsh-ocu-card-value{color:var(--dsw-alias-state-warning-primary,#b07d1a)}',
 			".dsh-ocu-bar{height:6px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.06));overflow:hidden}",
 			".dsh-ocu-bar-fill{display:block;height:100%;border-radius:inherit;background:var(--dsw-alias-brand-primary,#3b6ef6);transition:width .3s ease}",
-			".dsh-ocu-rows{list-style:none;margin:2px 0 0;padding:0;display:flex;flex-direction:column;gap:2px}",
-			".dsh-ocu-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 8px;border-radius:var(--dsw-radius-sm,8px);font-size:12.5px}",
-			".dsh-ocu-row:nth-child(odd){background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.03))}",
+			".dsh-ocu-rows{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;border:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1));border-radius:calc(var(--dsw-radius-sm,8px) + 2px);overflow:hidden}",
+			".dsh-ocu-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 12px;font-size:13px;transition:background .12s ease}",
+			".dsh-ocu-row+.dsh-ocu-row{border-top:1px solid var(--dsw-alias-border-l2,rgba(0,0,0,.1))}",
+			".dsh-ocu-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.03))}",
 			".dsh-ocu-row-main{display:flex;align-items:center;gap:10px;min-width:0;flex:1 1 auto}",
-			".dsh-ocu-row-name{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
-			".dsh-ocu-row-versions{display:inline-flex;align-items:center;gap:6px;color:var(--dsw-alias-label-secondary,#6b6b70);white-space:nowrap}",
+			".dsh-ocu-row-name{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+			".dsh-ocu-row-versions{display:inline-flex;align-items:center;gap:5px;padding:1px 6px;border-radius:6px;background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.04));font-size:11.5px;color:var(--dsw-alias-label-secondary,#6b6b70);white-space:nowrap}",
 			".dsh-ocu-version{font-variant-numeric:tabular-nums}",
-			".dsh-ocu-version-new{color:var(--dsw-alias-label-primary,#1c1c1e)}",
+			".dsh-ocu-version-new{color:var(--dsw-alias-label-primary,#1c1c1e);font-weight:550}",
 			".dsh-ocu-arrow{opacity:.55}",
-			".dsh-ocu-row-state{display:inline-flex;align-items:center;gap:6px;color:var(--dsw-alias-label-secondary,#6b6b70);white-space:nowrap;max-width:52%;overflow:hidden;text-overflow:ellipsis}",
-			'.dsh-ocu-row[data-tone="error"] .dsh-ocu-row-state{color:var(--dsw-alias-state-error-primary,#d64545)}',
-			'.dsh-ocu-row[data-tone="done"] .dsh-ocu-row-state{color:var(--dsw-alias-state-success-primary,#2f9e5f)}',
-			'.dsh-ocu-row[data-tone="pending"] .dsh-ocu-row-state{color:var(--dsw-alias-state-warning-primary,#b07d1a)}',
-			'.dsh-ocu-row[data-tone="warn"] .dsh-ocu-row-state{color:var(--dsw-alias-state-warning-primary,#b07d1a)}',
-			'.dsh-ocu-card[data-tone="warn"]{border-color:var(--dsw-alias-state-warning-primary,#b07d1a)}',
-			'.dsh-ocu-card[data-tone="warn"] .dsh-ocu-card-value{color:var(--dsw-alias-state-warning-primary,#b07d1a)}',
+			".dsh-ocu-row-state{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.04));font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary,#6b6b70);white-space:nowrap;max-width:52%;min-width:0}",
+			".dsh-ocu-row-state>span:not(.dsh-ocu-spinner){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+			'.dsh-ocu-row[data-tone="active"] .dsh-ocu-row-state{color:var(--dsw-alias-brand-primary,#3b6ef6);background:color-mix(in srgb,var(--dsw-alias-brand-primary,#3b6ef6) 10%,transparent)}',
+			'.dsh-ocu-row[data-tone="error"] .dsh-ocu-row-state{color:var(--dsw-alias-state-error-primary,#d64545);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 10%,transparent)}',
+			'.dsh-ocu-row[data-tone="done"] .dsh-ocu-row-state{color:var(--dsw-alias-state-success-primary,#2f9e5f);background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#2f9e5f) 10%,transparent)}',
+			'.dsh-ocu-row[data-tone="pending"] .dsh-ocu-row-state,.dsh-ocu-row[data-tone="warn"] .dsh-ocu-row-state{color:var(--dsw-alias-state-warning-primary,#b07d1a);background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b07d1a) 12%,transparent)}',
 			".dsh-ocu-card-note{margin:0;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary,#6b6b70)}",
 			".dsh-ocu-note-warn{color:var(--dsw-alias-state-warning-primary,#b07d1a)}",
-			".dsh-ocu-card-actions{display:flex;align-items:center;gap:10px;padding-top:2px}",
-			".dsh-ocu-primary{appearance:none;border:none;cursor:pointer;padding:0 14px;height:32px;border-radius:var(--dsw-radius-sm,8px);font-size:13px;font-weight:500;color:var(--dsw-alias-button-primary-text,#fff);background:var(--dsw-alias-button-primary-fill,#3b6ef6);transition:filter .15s ease,opacity .15s ease}",
+			".dsh-ocu-card-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding-top:2px}",
+			".dsh-ocu-primary{appearance:none;border:none;cursor:pointer;padding:0 14px;height:32px;border-radius:var(--dsw-radius-sm,8px);font-size:13px;font-weight:550;color:var(--dsw-alias-button-primary-text,#fff);background:var(--dsw-alias-button-primary-fill,#3b6ef6);transition:filter .15s ease,opacity .15s ease}",
 			".dsh-ocu-primary:hover{filter:brightness(1.06)}",
 			".dsh-ocu-primary:active{filter:brightness(.94)}",
+			".dsh-ocu-primary:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b6ef6);outline-offset:2px}",
 			'.dsh-ocu-primary[data-busy="true"]{opacity:.55;cursor:default}',
 			".dsh-ocu-primary:disabled{opacity:.55;cursor:default}",
 			".dsh-ocu-primary-warn{background:var(--dsw-alias-state-warning-primary,#b07d1a)}",
+			".dsh-ocu-primary-danger{color:var(--dsw-alias-state-error-primary,#d64545);background:transparent;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 45%,transparent)}",
+			".dsh-ocu-primary-danger:hover{filter:none;background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 10%,transparent)}",
 			".dsh-ocu-primary-quiet{color:var(--dsw-alias-label-primary,#1c1c1e);background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.06))}",
-			".dsh-ocu-card-foot{margin:2px 0 0;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary,#6b6b70)}",
+			".dsh-ocu-card-foot{margin:0;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary,#6b6b70)}",
+			".dsh-ocu-card-failed{background:var(--dsw-alias-bg-elevated,#fff);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 5%,var(--dsw-alias-bg-elevated,#fff))}",
+			".dsh-ocu-rows-failed{border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 35%,transparent)}",
+			".dsh-ocu-row-failed{align-items:flex-start;padding:11px 12px}",
+			".dsh-ocu-row-failed:hover{background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 5%,transparent)}",
+			'.dsh-ocu-row-failed[data-tone="active"]:hover{background:transparent}',
+			'.dsh-ocu-row-failed[data-tone="active"] .dsh-ocu-row-icon{color:var(--dsw-alias-brand-primary,#3b6ef6);margin-top:0}',
+			".dsh-ocu-row-icon{display:inline-flex;align-items:center;margin-top:1px;flex:0 0 auto;color:var(--dsw-alias-state-error-primary,#d64545)}",
+			".dsh-ocu-row-failed-main{flex-direction:column;align-items:stretch;gap:4px}",
+			".dsh-ocu-row-title{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}",
+			".dsh-ocu-row-error{font-size:12.5px;line-height:1.55;color:var(--dsw-alias-state-error-primary,#d64545);word-break:break-word;white-space:normal}",
+			".dsh-ocu-row-pending{font-size:12.5px;line-height:1.55;color:var(--dsw-alias-brand-primary,#3b6ef6);word-break:break-word;white-space:normal}",
+			".dsh-ocu-row-retry{appearance:none;flex:0 0 auto;cursor:pointer;height:26px;padding:0 12px;border-radius:999px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 45%,transparent);background:transparent;font-size:12px;font-weight:550;color:var(--dsw-alias-state-error-primary,#d64545);transition:background .15s ease,opacity .15s ease}",
+			".dsh-ocu-row-retry:hover{background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d64545) 10%,transparent)}",
+			".dsh-ocu-row-retry:focus-visible{outline:2px solid var(--dsw-alias-state-error-primary,#d64545);outline-offset:2px}",
+			".dsh-ocu-row-retry:disabled{opacity:.55;cursor:default}",
+			".dsh-ocu-row-retry:disabled:hover{background:transparent}",
 			".dsh-ocu-card-held{border-style:dashed}",
 			'.dsh-ocu-card-held .dsh-ocu-card-title{font-weight:500;color:var(--dsw-alias-label-secondary,#6b6b70)}',
-			".dsh-ocu-rows-held{margin-top:0}",
 			".dsh-ocu-row-held{font-size:12px}",
 			".dsh-ocu-row-held .dsh-ocu-row-state{white-space:normal;text-align:right;max-width:46%;overflow:visible;text-overflow:clip;line-height:1.45}",
-			'.dsh-ocu-switch{display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none;margin-left:auto;font-size:12px;white-space:nowrap;color:var(--dsw-alias-label-secondary,#6b6b70)}',
+			".dsh-ocu-row-held .dsh-ocu-row-state>span{white-space:normal;overflow:visible;text-overflow:clip}",
+			".dsh-ocu-switch{display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none;margin-left:auto;font-size:12px;white-space:nowrap;color:var(--dsw-alias-label-secondary,#6b6b70)}",
 			".dsh-ocu-switch-input{position:absolute;width:1px;height:1px;opacity:0;margin:0;pointer-events:none}",
-			".dsh-ocu-switch-track{position:relative;display:inline-block;width:26px;height:15px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.16));transition:background .15s ease}",
-			".dsh-ocu-switch-track::after{content:\"\";position:absolute;top:2px;left:2px;width:11px;height:11px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s ease}",
+			".dsh-ocu-switch-track{position:relative;display:inline-block;width:28px;height:16px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.16));transition:background .15s ease}",
+			".dsh-ocu-switch-track::after{content:\"\";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s ease}",
 			".dsh-ocu-switch-input:checked+.dsh-ocu-switch-track{background:var(--dsw-alias-state-warning-primary,#b07d1a)}",
-			".dsh-ocu-switch-input:checked+.dsh-ocu-switch-track::after{transform:translateX(11px)}",
+			".dsh-ocu-switch-input:checked+.dsh-ocu-switch-track::after{transform:translateX(12px)}",
 			".dsh-ocu-switch-input:focus-visible+.dsh-ocu-switch-track{outline:2px solid var(--dsw-alias-brand-primary,#3b6ef6);outline-offset:2px}",
 			".dsh-ocu-switch-input:disabled+.dsh-ocu-switch-track{opacity:.55}",
-			".dsh-ocu-row-action{appearance:none;border:none;cursor:pointer;padding:0 10px;height:24px;border-radius:var(--dsw-radius-sm,8px);font-size:12px;white-space:nowrap;color:var(--dsw-alias-button-primary-text,#fff);background:var(--dsw-alias-state-warning-primary,#b07d1a)}",
-			".dsh-ocu-row-action:hover{filter:brightness(1.06)}",
-			".dsh-ocu-row-action:active{filter:brightness(.94)}",
+			".dsh-ocu-row-action{appearance:none;flex:0 0 auto;cursor:pointer;padding:0 12px;height:26px;border-radius:999px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b07d1a) 45%,transparent);background:transparent;font-size:12px;font-weight:550;white-space:nowrap;color:var(--dsw-alias-state-warning-primary,#b07d1a);transition:background .15s ease,opacity .15s ease}",
+			".dsh-ocu-row-action:hover{background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b07d1a) 12%,transparent)}",
+			".dsh-ocu-row-action:focus-visible{outline:2px solid var(--dsw-alias-state-warning-primary,#b07d1a);outline-offset:2px}",
 			".dsh-ocu-row-action:disabled{opacity:.55;cursor:default}",
-			'@media (prefers-reduced-motion:reduce){.dsh-ocu-switch-track,.dsh-ocu-switch-track::after{transition:none}}',
-			"@media (max-width:560px){.dsh-ocu-page{padding:24px 20px 36px}.dsh-ocu-row{flex-direction:column;align-items:flex-start;gap:4px}.dsh-ocu-row-state{max-width:100%}.dsh-ocu-row-held .dsh-ocu-row-state{text-align:left;max-width:100%}}",
-			"@media (prefers-reduced-motion:reduce){.dsh-ocu-dot,.dsh-ocu-spin{animation:none}}"
+			".dsh-ocu-row-action:disabled:hover{background:transparent}",
+			".dsh-ocu-primary:disabled:hover{filter:none}",
+			"@media (max-width:560px){.dsh-ocu-page{padding:20px 16px 36px}.dsh-ocu-row:not(.dsh-ocu-row-failed){flex-direction:column;align-items:flex-start;gap:6px}.dsh-ocu-row-failed{flex-wrap:wrap}.dsh-ocu-row-failed .dsh-ocu-row-retry{align-self:flex-end}.dsh-ocu-row-state{max-width:100%}.dsh-ocu-row-held .dsh-ocu-row-state{text-align:left;max-width:100%}}",
+			"@media (prefers-reduced-motion:reduce){.dsh-ocu-dot,.dsh-ocu-spin{animation:none}.dsh-ocu-row,.dsh-ocu-bar-fill,.dsh-ocu-primary,.dsh-ocu-row-retry,.dsh-ocu-row-action,.dsh-ocu-switch-track,.dsh-ocu-switch-track::after{transition:none}}"
 		].join("\n");
 
 		/** Inject the stylesheet once; HMR reloads reuse the same element. */

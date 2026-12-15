@@ -678,6 +678,10 @@ function findButton(node, label) {
 	const text = JSON.stringify(view.output);
 	ok("transient failure keeps the retry action", text.includes("重试失败项"), text.slice(0, 1400));
 	ok("transient failure shows its message", text.includes("agents are running"), text.slice(0, 1400));
+	ok("failed row is moved into its own failed card", text.includes("dsh-ocu-card-failed") && text.includes("dsh-ocu-rows-failed") && text.includes("dsh-ocu-row-retry"), text.slice(0, 1600));
+	ok("failed card sits ahead of the other sections", text.indexOf("dsh-ocu-card-failed") < text.indexOf('"className":"dsh-ocu-card-title","children":"插件市场"'), text.slice(0, 1600));
+	ok("failed card counts and labels the failed plugin", text.includes("更新失败") && text.includes("1 个插件未能更新") && text.includes("beta") && text.includes("2.1.0"), text.slice(0, 1600));
+	ok("failed card explains the separate section", text.includes("已单独列在这里") && text.includes("重试"), text.slice(0, 1600));
 	ok("a failed run does not reload the page", env.reloads.count === 0, env.reloads.count);
 	view.unmount();
 }
@@ -1284,6 +1288,7 @@ function findButton(node, label) {
 	);
 	ok("an incompatible target gets a localized reason", text.includes("失败：与当前 DSH 版本不兼容"), text.slice(0, 1800));
 	ok("an incompatible target is not retryable", !text.includes("重试失败项"), text.slice(0, 1800));
+	ok("an incompatible failure is still listed in the failed card", text.includes("dsh-ocu-card-failed") && text.includes("dsh-ocu-rows-failed") && !text.includes("dsh-ocu-row-retry"), text.slice(0, 1800));
 	ok("the refusal keeps its detail as a tooltip", text.includes("@deepseek-ai/dsh-client-ui"), text.slice(0, 1800));
 	const zh = env.dicts["dsh-one-click-update"].zh;
 	const en = env.dicts["dsh-one-click-update"].en;

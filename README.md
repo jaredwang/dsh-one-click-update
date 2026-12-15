@@ -19,6 +19,8 @@ A one-click, zero-effort updater for the [DSH](https://github.com/deepseek-ai/de
 
 **跳过冷静期（开关）**：等待分类的卡片标题栏有一个「跳过冷静期」开关——打开后，每个等待中的插件行都会出现「立即更新」按钮（多行时卡片底部还有「全部立即更新」），点一下就**立刻安装仍在新版本成熟期内的那个版本**。桌面端插件市场自己的 `force` 在桌面 Host 上被显式禁用，所以这里改走本插件的覆盖安装路由：`POST /dsh-one-click-update/overlay {name,version,force:true}` 会让 Host 在这一次 pnpm 调用里额外带上 `--config.minimum-release-age=0`（pnpm 11 的发布年龄下限，默认 24 小时），装完同样校验落盘版本并要求重启。开关状态记在 `localStorage`（键 `dsh-one-click-update:skip-hold`），刷新后保留；关掉即恢复「只等待、不越过」的默认行为。旧版 Host 半部还不认识 `force` 时，页面会明确提示「当前运行的 Host 半部还不支持跳过冷静期：请先更新本插件再重启 DSH」，并退回市场自带的 `force` 请求，不会静默失败。
 
+**不兼容当前 DSH 版本的插件不会被硬装**：覆盖安装前，Host 半部会按 DSH 插件管理器同一套规则预检目标版本——读取当前运行的 `@deepseek-ai/dsh` 版本，用 profile 的 pnpm 执行 `pnpm view <name>@<version> name version engines peerDependencies --json`，若清单声明了 `engines.dsh` 就只按它判断，否则检查 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 的 `peerDependencies`（semver 按 `includePrerelease: true` 求值，支持 `workspace:^` / `~` / `*`），并尊重 profile 下 `compatibility.json` 里已有的版本豁免。不兼容时直接返回 `409 { code: "incompatible-version", hostVersion, incompatible }`，不会调用 `pnpm add`；页面把失败原因显示为「与当前 DSH 版本不兼容」（跳过冷静期的强制安装路径同样如此），且不提供重试按钮，悬停可看到 Host 返回的依赖明细。拿不到 Host 版本或清单时预检会放行，交给后续安装流程判断，不会把正常更新误拦成失败。
+
 桌面 App 的 GUI Host 并不像 CLI 那样被交给 `profileContext.packageManager`，所以覆盖安装的 pnpm 由 Host 半部自己找：先读 `profileContext` 里的 `packageManager`（旧版 DSH）或 `dir`（新版 DSH），拿不到可执行文件时就用桌面 App 自带的那份 pnpm（`<App>.app/Contents/Resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs`，以 `ELECTRON_RUN_AS_NODE=1` 由 App 二进制执行，和桌面 shell 自己跑 CLI 的方式一致）。两条都不成立时，页面不会谎称 Host 太旧，而是给出可照抄的手动命令：在 profile 目录执行 `pnpm add <name>@<version> --save-exact --config.minimum-release-age=0`，装好后重启 DSH。
 
 3. **让更新生效**：更新完成后，页面自己处理版本切换——只更新了客户端插件（`refreshRequired`）时自动刷新页面并提示「刷新页面后即可新建会话」（避免新旧两套 client modules 混用导致新建会话报错）；有插件的 Host 半部变了（`restartRequired`）时把「立即重启 DSH」按钮高亮（它其实一直在——平时是安静样式，随时可以点，不必等页面判定「需要重启」），一键把桌面 App 退出并重新打开。重启提醒会用 Host 的 `bootId` 记在 `localStorage` 里，**刷新页面也不会丢**；如果同时有 App 更新在跑，页面刷新会让位给 App 自带的更新流程（它自己会重启）。
@@ -44,6 +46,7 @@ A one-click, zero-effort updater for the [DSH](https://github.com/deepseek-ai/de
 | 跳过冷静期但 Host 没有 pnpm | 灰色 | 说明 Host 没有可用的 pnpm 上下文，并给出手动 `pnpm add … --config.minimum-release-age=0` 命令；该行保留可重试 |
 | 插件已挂载、覆盖安装成功 | 品牌色 | 「已覆盖安装 x.y.z，重启后生效」+ 「立即重启 DSH」 |
 | 插件已挂载、Host 尚未加载覆盖安装路由 | 品牌色 | 「当前 Host 还不支持覆盖安装」+ 「立即重启 DSH」（重启后重试即可） |
+| 目标版本不兼容当前 DSH | 红色警示 | 「失败：与当前 DSH 版本不兼容」，不提供重试按钮（悬停可见 Host 给出的依赖明细） |
 | 失败 | 红色警示 | 失败原因 + 重试失败项 |
 
 更新时最常遇到的两条提示，现在都会被自动处理，不再直接显示成失败：
@@ -72,7 +75,7 @@ A one-click, zero-effort updater for the [DSH](https://github.com/deepseek-ai/de
 | GET | `/dsh-one-click-update/restart` | 读取重启能力（`supported` / `mode` / `appPath` / `bundleId`，以及助手日志路径 `log`，无副作用） |
 | POST | `/dsh-one-click-update/restart[?dryRun=1]` | 202 = 已启动重启助手（响应带 `helper` 脚本路径与 `log` 日志路径）；501 = 当前 Host 不是桌面 App 的 Host；409 = 正在重启 |
 | GET | `/dsh-one-click-update/overlay` | 读取覆盖安装能力（`overlay` / `reason` / `force` / `source` / `releaseAgeOverride` / `detail`，无副作用） |
-| POST | `/dsh-one-click-update/overlay` | `{name,version,force?}` 覆盖安装到当前 profile：200 = 已安装且需重启（`force:true` 时响应带 `forced`）；400 = 包名/版本非法、未在 profile 声明或不是更新；409 = 成熟期或并发；501 = Host 既没有发布 pnpm 上下文、也找不到桌面 App 自带的 pnpm；500 = 安装失败/落盘校验不一致；504 = 超时。`force:true` 只给**这一次** pnpm 调用加 `--config.minimum-release-age=0`，不改 profile 的 `pnpm-workspace.yaml`，也不影响其他更新 |
+| POST | `/dsh-one-click-update/overlay` | `{name,version,force?}` 覆盖安装到当前 profile：200 = 已安装且需重启（`force:true` 时响应带 `forced`）；400 = 包名/版本非法、未在 profile 声明或不是更新；409 = 成熟期、并发，或与当前 DSH 版本不兼容（`code: "incompatible-version"`，响应带 `hostVersion` / `incompatible` 明细）；501 = Host 既没有发布 pnpm 上下文、也找不到桌面 App 自带的 pnpm；500 = 安装失败/落盘校验不一致；504 = 超时（连续 120 秒无输出，或总时长超过 900 秒）。`force:true` 只给**这一次** pnpm 调用加 `--config.minimum-release-age=0`，不改 profile 的 `pnpm-workspace.yaml`，也不影响其他更新 |
 
 ## 明确的限制（不是 bug）
 
@@ -81,11 +84,11 @@ A one-click, zero-effort updater for the [DSH](https://github.com/deepseek-ai/de
 - **重启靠一个后台助手脚本**：桌面端 preload 没有 quit/relaunch 通道，插件市场自己的 restart 在 desktop 下也被禁用（`restart.supported: false`，`managedBy: "desktop-host"`），所以「立即重启 DSH」由本插件的 Host 路由写一个临时脚本、脱离进程运行：先用 AppleScript 让 App 正常退出，确认 LaunchServices 里**真的没有这个 App**之后，再分几路把它重新打开。
   - 判断「真的退出了」不再只看 `process.ppid`（那个 pid 可能是包装进程、甚至就是 launchd），也不再只靠 `pgrep`：当前 macOS 上 `pgrep -f "<App>.app/Contents/MacOS/"` **看不到 App 主进程**（只有 Chromium 的子进程能匹配），会误判成「已经退出」。现在以 LaunchServices 为准——`lsappinfo find bundleID=<bundle>` 返回空才算走了，`pgrep` 只作没有 `lsappinfo` 时的兜底。
   - 这一点是关键：早先的版本在 App 还在退出的那一秒就判「已退出」并立刻 `open`，LaunchServices 会把这次打开请求吸收给「正在关闭的那个 App」，于是什么都不发生。
-  - 重新打开分几路，每一路都要看到 App 真的回来才算数（最多 2 轮）：`open -a` → `launchctl submit … open -a`（让 launchd 在进程树之外发起，绕开「App 自己打开自己」的怪异情境）→ `open -b <bundle>` → `open -n -a`（强制新实例）。App 回来后还会再观察 5 秒，确认不是「闪一下就没了」。
+  - 重新打开分几路，每一路都要看到 App 真的回来才算数（最多 2 轮）：`open -a` → `open -b <bundle>` → `open -n -a`（强制新实例）。App 回来后还会再观察 5 秒，确认不是「闪一下就没了」。
   - 退出请求本身也有超时：AppleScript 的 `quit` 要等 App 应答，若 App 正弹确认框它会一直挂着；助手最多等 15 秒，超时就放弃这条请求（不杀 App），接着按「App 是否还在」决定要不要重开。
   - 每次判断都写进 `${TMPDIR:-/tmp}/dsh-one-click-update-restart.log`（`GET` / `POST` 响应里的 `log` 字段就是它），每一路的命令与退出码都在里面。重启后没有弹回来，先看这个文件：`app is still running … not reopening` 表示退出被确认框或运行中的任务拦住了；`… (exit=0)` 但随后 `did not come back` 表示 LaunchServices 收下了请求却没真的启动；末尾的 `lsappinfo find` 输出说明当时 App 注册状态。
   - 它**不会强杀**——如果 App 正在跑任务、退出被确认框拦住，助手会放弃并让确认框由你决定。重启入口只在「Host 真的是桌面 App 拉起的」情况下可用（普通 `dsh web` 会得到 501，网页端改用插件市场自己的 restart 接口）。
-- **覆盖安装不是「热更新」**：它只把新版本写到磁盘，正在运行的 Host/页面仍跑旧代码，必须重启 DSH 才生效；之所以这样做，是因为桌面 Host 在插件挂载期间拒绝移除（`bundle-in-use`），而市场托管更新必须先移除。覆盖安装默认**不**绕过 market/ pnpm 的成熟期检查（超时/成熟期会如实返回 409），只有页面上的「跳过冷静期」开关会让那一次调用带上 `--config.minimum-release-age=0`；那一次调用也不要求 `profileContext` 里有 pnpm——拿不到时用桌面 App 自带的那份（见上）；它也不改变 profile 里 `dsh.profile.bundles` 的选择，更不会把 `name@version` 写进 `pnpm-workspace.yaml` 的 `minimumReleaseAgeExclude`（那是持久的 profile 策略改动，本插件不做）。
+- **覆盖安装不是「热更新」**：它只把新版本写到磁盘，正在运行的 Host/页面仍跑旧代码，必须重启 DSH 才生效；之所以这样做，是因为桌面 Host 在插件挂载期间拒绝移除（`bundle-in-use`），而市场托管更新必须先移除。覆盖安装默认**不**绕过 market/ pnpm 的成熟期检查（超时/成熟期会如实返回 409），只有页面上的「跳过冷静期」开关会让那一次调用带上 `--config.minimum-release-age=0`；那一次调用也不要求 `profileContext` 里有 pnpm——拿不到时用桌面 App 自带的那份（见上）；它也不改变 profile 里 `dsh.profile.bundles` 的选择，更不会把 `name@version` 写进 `pnpm-workspace.yaml` 的 `minimumReleaseAgeExclude`（那是持久的 profile 策略改动，本插件不做）。安装前还会按 DSH 插件管理器的规则检查目标版本与当前 DSH 是否兼容（见上），不兼容直接返回 409 `incompatible-version`；Host 版本或目标清单读取失败时放行。
 - **桌面端可能压住刚发布的新版本**：market 的 `holdYoungReleases` 会让刚发布的版本暂不显示为可更新；此时 summary 的 `updatable` 会少算或为 0，属正常。页面会从 `GET /dsh-market/updates` 识别这些插件（包括 v1 仍列为可更新、但最新版其实被 hold 的），整体放进「等待成熟期」分类、不发起更新；该面板接口不可用时退回纯 v1 视图，只是看不到等待分类，不影响正常更新。这一等待本质上来自 pnpm 11 的 `minimumReleaseAge`（桌面 profile 未配置时默认 1440 分钟），要立刻安装就打开「跳过冷静期」。
 - **operation 只活在当前 Host 进程里**：查不到的 operation 会 404（本插件按 “operation lost” 失败处理），重启 Harness 后旧的 operation id 即失效。
 - 当前 DSH App 版本号不在 product API 里（只给 `phase` / `version` / `percent` / `failure`），「当前版本」由桌面端自己的对话框展示。
@@ -101,7 +104,7 @@ A one-click, zero-effort updater for the [DSH](https://github.com/deepseek-ai/de
 ```
 package.json        bundle 清单（dsh.bundle.patch + dsh.client）
 cordis.patch.yml    insert 本插件
-index.js            Host 半部：/dsh-one-click-update/restart（一键重启助手脚本）与 /dsh-one-click-update/overlay（已挂载插件的覆盖安装，`force` 时放开发布年龄等待）
+index.js            Host 半部：/dsh-one-click-update/restart（一键重启助手脚本）与 /dsh-one-click-update/overlay（已挂载插件的覆盖安装，含 DSH 兼容性预检，`force` 时放开发布年龄等待）
 client.js           浏览器半部：slot 注册 + 更新状态机 + React 组件（含等待成熟期分类与「跳过冷静期」开关）
 locale/{zh,en}.json 插件管理器里显示的标题与描述
 icon.svg            64x64 图标
@@ -134,9 +137,17 @@ npm test        # = node test/smoke.mjs && node test/host.mjs
 node --check client.js
 ```
 
-冒烟测试不依赖任何 npm 包：它用一个 mini React 与伪 `fetch` / 伪桌面桥渲染真实的 `client.js`，覆盖自动开始、串行更新、失败重试、**成熟期等待（不是失败）**、**已挂载插件回退覆盖安装（以及 Host 未加载路由时的受阻提示）**、**跳过冷静期的开关/单行/全部安装/旧 Host 退回/无 pnpm Host 的手动指引**、客户端更新后的自动刷新、**常驻重启按钮（空闲时的安静样式与请求）**、无插件市场、无桌面桥，以及最新版仍在成熟期的插件独立成类且不参与更新（即使 v1 把它列为可更新）、旧市场没有面板接口时退回纯 v1 视图、App 状态晚到（慢 `updates.status()`）仍会自动打开更新、**更新记录因市场重载丢失（已装/未装两种）**、**锁被其他操作占用（POST 409 与操作结果两条路径）**等路径，以及**安装交接超时后的自动重试**、**Host 尚在热重载时先探测再打开**等路径（155 项断言）。`test/host.mjs` 用假的 `ctx` / request / response 覆盖 macOS / Windows / Linux 的重启脚本、非桌面 Host 的 501、外站 Origin 的 403、重复重启的 409、覆盖安装的参数/版本/依赖/成熟期/落盘校验与并发 409，以及**强制覆盖安装的 argv（`--config.minimum-release-age=0`）与响应标记**、两条路由的注册与清理（99 项断言）。
+冒烟测试不依赖任何 npm 包：它用一个 mini React 与伪 `fetch` / 伪桌面桥渲染真实的 `client.js`，覆盖自动开始、串行更新、失败重试、**成熟期等待（不是失败）**、**已挂载插件回退覆盖安装（以及 Host 未加载路由时的受阻提示）**、**跳过冷静期的开关/单行/全部安装/旧 Host 退回/无 pnpm Host 的手动指引**、**不兼容当前 DSH 的本地化提示（普通与强制安装路径，且不提供重试）**、客户端更新后的自动刷新、**常驻重启按钮（空闲时的安静样式与请求）**、无插件市场、无桌面桥，以及最新版仍在成熟期的插件独立成类且不参与更新（即使 v1 把它列为可更新）、旧市场没有面板接口时退回纯 v1 视图、App 状态晚到（慢 `updates.status()`）仍会自动打开更新、**更新记录因市场重载丢失（已装/未装两种）**、**锁被其他操作占用（POST 409 与操作结果两条路径）**等路径，以及**安装交接超时后的自动重试**、**Host 尚在热重载时先探测再打开**等路径（164 项断言）。`test/host.mjs` 用假的 `ctx` / request / response 覆盖 macOS / Windows / Linux 的重启脚本、非桌面 Host 的 501、外站 Origin 的 403、重复重启的 409、覆盖安装的参数/版本/依赖/成熟期/落盘校验与并发 409、**DSH 兼容性语义（semver、engines.dsh / peerDependencies、workspace 协议、豁免、Host 版本发现）与不兼容 409 预检（含豁免放行、清单读取失败放行）**，以及**强制覆盖安装的 argv（`--config.minimum-release-age=0`）与响应标记**、两条路由的注册与清理（126 项断言）。
 
 ## 更新说明
+
+### 0.7.0
+
+- 新增：**覆盖安装前预检目标版本与当前 DSH 的兼容性**。Host 半部按 DSH 插件管理器同一套规则读取运行中的 `@deepseek-ai/dsh` 版本（兼容 `DSH_INSTALL_DIR`、CLI 与桌面 App 的 `app.asar/dsh` 布局），用 `pnpm view` 读取目标清单，判断 `engines.dsh` 或 `@deepseek-ai/dsh*` 的 `peerDependencies`（`includePrerelease: true`，支持 `workspace:^/~/*`），并尊重 profile 的 `compatibility.json` 版本豁免；不兼容时返回 `409 incompatible-version`，不再调用 `pnpm add`。Host 版本或清单读不到时放行，避免误拦。
+- 新增：页面把 `incompatible-version` 显示为「与当前 DSH 版本不兼容」（英文 `Incompatible with this DSH version`），普通覆盖安装与「跳过冷静期」的强制安装路径一致，且该失败不可重试；悬停提示保留 Host 返回的依赖明细。
+- 修复：覆盖安装的超时从固定 300 秒改为「连续 120 秒无输出才算卡住、总时长上限 900 秒」，pnpm 输出进度时持续续期，避免大包安装或 registry 退避时被误判超时；超时仍返回 504。
+- 文档：同步覆盖安装兼容性预检、状态表、接口说明与自检说明，并删掉限制说明里已不存在的 `launchctl` 重开路径。
+- 测试：`test/host.mjs` 126 项断言、`test/smoke.mjs` 164 项断言。
 
 ### 0.6.6
 

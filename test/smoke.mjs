@@ -195,6 +195,8 @@ function makeApi(options) {
 		overlayHold: options.overlayHold ?? false,
 		// A Host half older than the switch: the capability document has no `force`.
 		overlayLegacy: options.overlayLegacy ?? false,
+		// The target version is refused by the running DSH's compatibility gate.
+		overlayIncompatible: options.overlayIncompatible ?? false,
 		details: options.updatesDetail,
 		detailsStatus: options.updatesDetailStatus ?? 200,
 		detailCalls: 0,
@@ -308,6 +310,22 @@ function makeApi(options) {
 						ok: false,
 						code: "RELEASE_TOO_FRESH",
 						error: "the release is too fresh (release age held)"
+					});
+				}
+				if (api.overlayIncompatible) {
+					return resp(409, {
+						ok: false,
+						code: "incompatible-version",
+						error:
+							payload.name + "@" + payload.version +
+							" is incompatible with DSH 0.3.0-rc.2: requirements {\"@deepseek-ai/dsh-client-ui\":\"^0.2.0-0\"}",
+						hostVersion: "0.3.0-rc.2",
+						incompatible: {
+							name: payload.name,
+							version: payload.version,
+							runtimeVersion: "0.3.0-rc.2",
+							requirements: { "@deepseek-ai/dsh-client-ui": "^0.2.0-0" }
+						}
 					});
 				}
 				return resp(200, {
@@ -1241,6 +1259,82 @@ function findButton(node, label) {
 	await sleep(2600);
 	ok("busy host: the open follows a settled Host", bridgeCalls.open === before + 1, bridgeCalls.open);
 	ok("busy host: the probe answered in the end", env.api.probeFailures === 1, env.api.probeFailures);
+	view.unmount();
+}
+
+/* ------------------------------------------------------------------ */
+/* Scenario 25 — an incompatible target refused by the Host overlay    */
+/* ------------------------------------------------------------------ */
+{
+	const env = await load({
+		appPhase: "idle",
+		packages: [{ name: "dsh-better-sidebar", source: "npm", installedVersion: "0.28.2", latestVersion: "0.31.0" }],
+		inUseNames: ["dsh-better-sidebar"],
+		overlayIncompatible: true
+	});
+	await sleep(80);
+	const page = env.registered.find((r) => r.options.name === "main");
+	const view = env.React.mount(page.component, { t: env.t });
+	await sleep(2600);
+	const text = JSON.stringify(view.output);
+	ok(
+		"an incompatible overlay is attempted through the fallback",
+		env.api.overlays.length === 1 && env.api.overlays[0].version === "0.31.0",
+		JSON.stringify(env.api.overlays)
+	);
+	ok("an incompatible target gets a localized reason", text.includes("失败：与当前 DSH 版本不兼容"), text.slice(0, 1800));
+	ok("an incompatible target is not retryable", !text.includes("重试失败项"), text.slice(0, 1800));
+	ok("the refusal keeps its detail as a tooltip", text.includes("@deepseek-ai/dsh-client-ui"), text.slice(0, 1800));
+	const zh = env.dicts["dsh-one-click-update"].zh;
+	const en = env.dicts["dsh-one-click-update"].en;
+	ok(
+		"incompatible has zh/en sentences",
+		typeof zh["plugins.incompatible"] === "string" && typeof en["plugins.incompatible"] === "string"
+	);
+	view.unmount();
+}
+
+/* ------------------------------------------------------------------ */
+/* Scenario 26 — forcing a held release also respects the Host gate    */
+/* ------------------------------------------------------------------ */
+{
+	const env = await load({
+		appPhase: "idle",
+		packages: [],
+		overlayForce: true,
+		overlayIncompatible: true,
+		storage: { "dsh-one-click-update:skip-hold": "1" },
+		updatesDetail: {
+			dshmarket: {
+				updateAvailable: false,
+				current: "1.73.19",
+				latest: "1.73.20",
+				heldUpdate: { latest: "1.73.20" }
+			}
+		}
+	});
+	await sleep(80);
+	const page = env.registered.find((r) => r.options.name === "main");
+	const view = env.React.mount(page.component, { t: env.t });
+	await sleep(200);
+	const button = findButton(view.output, "立即更新");
+	ok("the incompatible forced path is offered", !!button, button);
+	if (button) {
+		await button.props.onClick();
+		await sleep(150);
+		const after = JSON.stringify(view.output);
+		ok(
+			"the forced overlay reaches the Host",
+			JSON.stringify(env.api.overlays) === '[{"name":"dshmarket","version":"1.73.20","force":true}]',
+			JSON.stringify(env.api.overlays)
+		);
+		ok(
+			"the forced row shows the localized incompatibility",
+			after.includes("立即更新失败：与当前 DSH 版本不兼容"),
+			after.slice(0, 2400)
+		);
+		ok("the incompatible held row stays for a retry", after.includes("dsh-ocu-card-held"), after.slice(0, 2200));
+	}
 	view.unmount();
 }
 

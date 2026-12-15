@@ -88,8 +88,20 @@ const REOPEN_SETTLE_MS = 2_000;
 /** How long to wait inside one settle for the app's owner pid to really die (ms). */
 const OWNER_WAIT_MS = 20_000;
 
-/** How long one overlay install may take before it is abandoned (ms). */
-const OVERLAY_TIMEOUT_MS = 300_000;
+/**
+ * How long an overlay install may run with no output before it is treated as
+ * hung and abandoned (ms). pnpm prints a progress line as it resolves and
+ * downloads, so this much silence means the network stalled; every chunk of
+ * output re-arms the clock. Registry 5xx storms make pnpm back off a full
+ * minute at a time, so the idle window is generous rather than tight.
+ */
+const OVERLAY_IDLE_TIMEOUT_MS = 120_000;
+
+/**
+ * Hard ceiling on one overlay install regardless of output, so a package
+ * manager that keeps printing forever still cannot wedge the route (ms).
+ */
+const OVERLAY_MAX_TIMEOUT_MS = 900_000;
 
 /**
  * pnpm's own switch for the fresh-release hold (`minimumReleaseAge`, 24h by
@@ -554,6 +566,326 @@ function installedVersion(directory, name) {
 	return typeof manifest?.version === "string" ? manifest.version : void 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Host compatibility                                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Parse a plain semantic version. Returns undefined for anything else, so a
+ * malformed host version simply disables the compatibility pre-check instead
+ * of blocking every install.
+ */
+function parseSemver(value) {
+	if (typeof value !== "string") return void 0;
+	const match = value.trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/);
+	if (match === null) return void 0;
+	return {
+		major: Number(match[1]),
+		minor: Number(match[2]),
+		patch: Number(match[3]),
+		prerelease: match[4] === void 0 ? [] : match[4].split(".")
+	};
+}
+
+function comparePrerelease(left, right) {
+	if (left.length === 0 && right.length === 0) return 0;
+	if (left.length === 0) return 1;
+	if (right.length === 0) return -1;
+	const length = Math.max(left.length, right.length);
+	for (let index = 0; index < length; index += 1) {
+		const a = left[index];
+		const b = right[index];
+		if (a === void 0) return -1;
+		if (b === void 0) return 1;
+		if (a === b) continue;
+		const aNumber = /^\d+$/.test(a);
+		const bNumber = /^\d+$/.test(b);
+		if (aNumber && bNumber) return Number(a) - Number(b);
+		if (aNumber) return -1;
+		if (bNumber) return 1;
+		return a < b ? -1 : 1;
+	}
+	return 0;
+}
+
+function compareParsed(left, right) {
+	for (const field of ["major", "minor", "patch"]) {
+		if (left[field] !== right[field]) return left[field] - right[field];
+	}
+	return comparePrerelease(left.prerelease, right.prerelease);
+}
+
+/** A comparator's version, where `1.2` leaves patch undefined (an x-range). */
+function parsePartial(value) {
+	const match = String(value).trim().match(/^v?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/);
+	if (match === null) return void 0;
+	const part = (raw) => (raw === void 0 || /^[xX*]$/.test(raw) ? void 0 : Number(raw));
+	const major = part(match[1]);
+	const minor = major === void 0 ? void 0 : part(match[2]);
+	const patch = minor === void 0 ? void 0 : part(match[3]);
+	return {
+		major,
+		minor,
+		patch,
+		prerelease: match[4] === void 0 ? [] : match[4].split(".")
+	};
+}
+
+function partialVersion(partial, prerelease = partial.prerelease) {
+	return {
+		major: partial.major ?? 0,
+		minor: partial.minor ?? 0,
+		patch: partial.patch ?? 0,
+		prerelease
+	};
+}
+
+/** The first version above a partial range (`1.2` -> `1.3.0-0`). */
+function nextUpper(partial) {
+	if (partial.major === void 0) return void 0;
+	if (partial.minor === void 0) return { major: partial.major + 1, minor: 0, patch: 0, prerelease: ["0"] };
+	if (partial.patch === void 0) return { major: partial.major, minor: partial.minor + 1, patch: 0, prerelease: ["0"] };
+	return void 0;
+}
+
+/** One whitespace token of a range into primitive comparators. */
+function desugarToken(raw) {
+	const token = raw.trim();
+	if (token === "" || token === "*" || token === "x" || token === "X") return [];
+	const caret = token.match(/^\^(.+)$/);
+	if (caret !== null) {
+		const partial = parsePartial(caret[1]);
+		if (partial === void 0) return void 0;
+		if (partial.major === void 0) return [];
+		const lower = partialVersion(partial);
+		let upper;
+		if (partial.major > 0) upper = { major: partial.major + 1, minor: 0, patch: 0, prerelease: ["0"] };
+		else if (partial.minor === void 0) upper = { major: 1, minor: 0, patch: 0, prerelease: ["0"] };
+		else if (partial.minor > 0) upper = { major: 0, minor: partial.minor + 1, patch: 0, prerelease: ["0"] };
+		else if (partial.patch === void 0) upper = { major: 0, minor: 1, patch: 0, prerelease: ["0"] };
+		else upper = { major: 0, minor: 0, patch: partial.patch + 1, prerelease: ["0"] };
+		return [{ op: ">=", version: lower }, { op: "<", version: upper }];
+	}
+	const tilde = token.match(/^~(.+)$/);
+	if (tilde !== null) {
+		const partial = parsePartial(tilde[1]);
+		if (partial === void 0) return void 0;
+		if (partial.major === void 0) return [];
+		const lower = partialVersion(partial);
+		const upper = partial.minor === void 0
+			? { major: partial.major + 1, minor: 0, patch: 0, prerelease: ["0"] }
+			: { major: partial.major, minor: partial.minor + 1, patch: 0, prerelease: ["0"] };
+		return [{ op: ">=", version: lower }, { op: "<", version: upper }];
+	}
+	const operator = token.match(/^(>=|<=|>|<|=)?(.*)$/);
+	const op = operator[1] ?? "";
+	const partial = parsePartial(operator[2]);
+	if (partial === void 0) return void 0;
+	if (partial.major === void 0) return op === "<" || op === ">" ? void 0 : [];
+	const lower = partialVersion(partial);
+	const upper = nextUpper(partial);
+	const full = partial.minor !== void 0 && partial.patch !== void 0;
+	switch (op) {
+		case ">=":
+			return [{ op: ">=", version: lower }];
+		case ">":
+			return full ? [{ op: ">", version: lower }] : [{ op: ">=", version: upper }];
+		case "<":
+			return [{ op: "<", version: full ? lower : { ...lower, prerelease: ["0"] } }];
+		case "<=":
+			return full ? [{ op: "<=", version: lower }] : [{ op: "<", version: upper }];
+		default:
+			return full
+				? [{ op: "=", version: lower }]
+				: [{ op: ">=", version: lower }, { op: "<", version: upper }];
+	}
+}
+
+function parseRangeSet(text) {
+	const trimmed = text.trim();
+	if (trimmed === "") return void 0;
+	const hyphen = trimmed.match(/^(\S+)\s+-\s+(\S+)$/);
+	if (hyphen !== null) {
+		const low = parsePartial(hyphen[1]);
+		const high = parsePartial(hyphen[2]);
+		if (low === void 0 || high === void 0 || low.major === void 0 || high.major === void 0) return void 0;
+		const upper = nextUpper(high);
+		return [
+			{ op: ">=", version: partialVersion(low) },
+			upper === void 0 ? { op: "<=", version: partialVersion(high) } : { op: "<", version: upper }
+		];
+	}
+	const normalized = trimmed.replace(/\s*(>=|<=|>|<|=)\s+/g, "$1");
+	const comparators = [];
+	for (const token of normalized.split(/\s+/)) {
+		const expanded = desugarToken(token);
+		if (expanded === void 0) return void 0;
+		comparators.push(...expanded);
+	}
+	return comparators;
+}
+
+function matchesComparator(version, comparator) {
+	const order = compareParsed(version, comparator.version);
+	switch (comparator.op) {
+		case ">=":
+			return order >= 0;
+		case ">":
+			return order > 0;
+		case "<=":
+			return order <= 0;
+		case "<":
+			return order < 0;
+		case "=":
+			return order === 0;
+		default:
+			return false;
+	}
+}
+
+/**
+ * Whether `version` satisfies an npm range, with prereleases participating the
+ * way DSH's own gate reads them (`semver.satisfies(..., {includePrerelease:true})`).
+ * Returns undefined for an invalid range or version, which callers treat as
+ * "cannot judge" rather than "incompatible".
+ */
+export function satisfiesSemver(version, range) {
+	if (typeof version !== "string" || typeof range !== "string") return void 0;
+	const parsed = parseSemver(version);
+	if (parsed === void 0) return void 0;
+	if (range.trim() === "") return false;
+	let valid = true;
+	for (const set of range.split("||")) {
+		const comparators = parseRangeSet(set);
+		if (comparators === void 0) {
+			valid = false;
+			break;
+		}
+		if (comparators.every((comparator) => matchesComparator(parsed, comparator))) return true;
+	}
+	return valid ? false : void 0;
+}
+
+/**
+ * Mirror DSH's plugin compatibility gate: an own `engines.dsh` range decides
+ * alone; otherwise every `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*` peer must
+ * match. Returns the unmet requirements, or undefined when compatible (or when
+ * the manifest or host version cannot be judged).
+ */
+export function evaluateHostCompatibility(manifest, hostVersion) {
+	if (typeof hostVersion !== "string" || parseSemver(hostVersion) === void 0) return void 0;
+	if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest)) return void 0;
+	const engines = Object.hasOwn(manifest, "engines") ? manifest.engines : void 0;
+	if (engines !== void 0) {
+		if (engines === null || typeof engines !== "object" || Array.isArray(engines)) return void 0;
+		if (Object.hasOwn(engines, "dsh")) {
+			const range = engines.dsh;
+			if (typeof range !== "string") return void 0;
+			const ok = satisfiesSemver(hostVersion, range);
+			if (ok === void 0) return void 0;
+			return ok ? void 0 : { requirements: { "engines.dsh": range } };
+		}
+	}
+	const peers = Object.hasOwn(manifest, "peerDependencies") ? manifest.peerDependencies : void 0;
+	if (peers === void 0) return void 0;
+	if (peers === null || typeof peers !== "object" || Array.isArray(peers)) return void 0;
+	const unmet = {};
+	for (const [name, range] of Object.entries(peers)) {
+		if (name !== "@deepseek-ai/dsh" && !name.startsWith("@deepseek-ai/dsh-")) continue;
+		if (typeof range !== "string") return void 0;
+		const effective = range === "workspace:^" || range === "workspace:~" || range === "workspace:*" ? hostVersion : range;
+		const ok = satisfiesSemver(hostVersion, effective);
+		if (ok === void 0) return void 0;
+		if (!ok) unmet[name] = range;
+	}
+	return Object.keys(unmet).length === 0 ? void 0 : { requirements: unmet };
+}
+
+/**
+ * The running DSH version. Desktop hosts are started from inside the app's
+ * `app.asar/dsh` payload without `DSH_INSTALL_DIR`, so the script location and
+ * packaged app layout are walked as well.
+ */
+export function hostDshVersion(options = {}) {
+	const env = options.env ?? process.env;
+	const read = options.readJson ?? readJsonFile;
+	const exists = options.exists ?? existsSync;
+	const versionOf = (file) => {
+		const manifest = read(file);
+		return manifest?.name === "@deepseek-ai/dsh" && typeof manifest.version === "string" && parseSemver(manifest.version) !== void 0
+			? manifest.version
+			: void 0;
+	};
+	const directories = [];
+	if (typeof env.DSH_INSTALL_DIR === "string" && env.DSH_INSTALL_DIR !== "") directories.push(env.DSH_INSTALL_DIR);
+	const script = options.scriptPath ?? (typeof process.argv?.[1] === "string" ? process.argv[1] : void 0);
+	if (typeof script === "string" && script !== "") {
+		let directory = dirname(script);
+		for (let depth = 0; depth < 8; depth += 1) {
+			directories.push(directory);
+			const parent = dirname(directory);
+			if (parent === directory) break;
+			directory = parent;
+		}
+	}
+	const execPath = options.execPath ?? (options.execPath === void 0 && options.scriptPath === void 0 ? process.execPath : void 0);
+	if (typeof execPath === "string" && execPath !== "") {
+		const marker = execPath.lastIndexOf("/Contents/MacOS/");
+		if (marker !== -1) directories.push(join(execPath.slice(0, marker), "Contents", "Resources", "app.asar", "dsh"));
+		directories.push(join(dirname(execPath), "resources", "app.asar", "dsh"));
+	}
+	for (const directory of directories) {
+		for (const file of [
+			join(directory, "package.json"),
+			join(directory, "dsh", "package.json"),
+			join(directory, "node_modules", "@deepseek-ai", "dsh", "package.json"),
+			join(directory, "dsh", "node_modules", "@deepseek-ai", "dsh", "package.json")
+		]) {
+			if (exists(file) !== true && options.exists !== void 0) continue;
+			const version = versionOf(file);
+			if (version !== void 0) return version;
+		}
+	}
+	return void 0;
+}
+
+/** Whether the profile's compatibility.json exempts this exact version. */
+function isVersionExempt(profileDir, name, version, hostVersion) {
+	const compatibility = readJsonFile(join(profileDir, "compatibility.json"));
+	if (compatibility === null || typeof compatibility !== "object" || Array.isArray(compatibility)) return false;
+	const versions = compatibility[`${name}@${version}`];
+	return Array.isArray(versions) && versions.includes(hostVersion);
+}
+
+/**
+ * Ask the profile's package manager for one exact version's manifest, the same
+ * lookup DSH's own install preflight uses (`pnpm view ... engines
+ * peerDependencies --json`). Returns undefined when the lookup cannot answer,
+ * so the install is left to pnpm rather than blocked by a metadata failure.
+ */
+async function viewPackageManifest(current, name, version, options = {}) {
+	const timeout = options.viewTimeoutMs ?? 20_000;
+	const result = await runPackageManager(current.invocation, current.directory, [
+		"view",
+		`${name}@${version}`,
+		"name",
+		"version",
+		"engines",
+		"peerDependencies",
+		"--json",
+		"--config.fetch-retries=0"
+	], { idleTimeoutMs: timeout, maxTimeoutMs: timeout + 5_000 });
+	if (result.timedOut === true || result.exitCode !== 0) return void 0;
+	const text = result.stdout.trim();
+	const start = text.search(/[[{]/);
+	try {
+		const value = JSON.parse(start === -1 ? text : text.slice(start));
+		return Array.isArray(value) ? value.at(-1) : value;
+	} catch (error) {
+		return void 0;
+	}
+}
+
 /**
  * The runtime directory of the packaged app this Host runs inside, when there
  * is one. A Desktop Host is started by the app bundle but is not handed the
@@ -667,9 +999,18 @@ function invocationEnv(invocation) {
 /**
  * Run the host package manager with extra arguments in the profile directory.
  * Resolves (never rejects) with `{exitCode, stdout, stderr, timedOut}`.
+ *
+ * A fixed wall-clock cap misfires on a slow but healthy install: from a network
+ * far from the registry, pnpm spends minutes in supply-chain verification and
+ * backs off a full minute on every 5xx while it is still making progress. So the
+ * clock is an *idle* one — every stdout/stderr chunk re-arms it — with a much
+ * larger hard ceiling as a backstop for a package manager that never stops
+ * talking. `idleTimeoutMs` / `maxTimeoutMs` override both; `timeoutMs` is kept
+ * as a legacy alias for the idle window.
  */
 export function runPackageManager(invocation, directory, args, options = {}) {
-	const timeoutMs = options.timeoutMs ?? OVERLAY_TIMEOUT_MS;
+	const idleTimeoutMs = options.idleTimeoutMs ?? options.timeoutMs ?? OVERLAY_IDLE_TIMEOUT_MS;
+	const maxTimeoutMs = options.maxTimeoutMs ?? OVERLAY_MAX_TIMEOUT_MS;
 	const spawnImpl = options.spawn ?? spawn;
 	const windows = process.platform === "win32" && /\.cmd$/i.test(invocation.command);
 	return new Promise((resolve) => {
@@ -690,15 +1031,20 @@ export function runPackageManager(invocation, directory, args, options = {}) {
 		let stderr = "";
 		let timedOut = false;
 		let settled = false;
+		let idleTimer;
+		let maxTimer;
 		let killTimer;
 		const finish = (result) => {
 			if (settled) return;
 			settled = true;
-			clearTimeout(timer);
+			clearTimeout(idleTimer);
+			clearTimeout(maxTimer);
 			clearTimeout(killTimer);
 			resolve(result);
 		};
-		const timer = setTimeout(() => {
+		// Abandon the install: ask nicely, then force it after a grace period.
+		const abandon = () => {
+			if (settled || timedOut) return;
 			timedOut = true;
 			try {
 				child.kill("SIGTERM");
@@ -713,13 +1059,24 @@ export function runPackageManager(invocation, directory, args, options = {}) {
 				}
 			}, 5000);
 			if (typeof killTimer.unref === "function") killTimer.unref();
-		}, timeoutMs);
-		if (typeof timer.unref === "function") timer.unref();
+		};
+		// Restart the idle countdown; called on every chunk of progress.
+		const armIdle = () => {
+			if (settled || timedOut) return;
+			clearTimeout(idleTimer);
+			idleTimer = setTimeout(abandon, idleTimeoutMs);
+			if (typeof idleTimer.unref === "function") idleTimer.unref();
+		};
+		maxTimer = setTimeout(abandon, maxTimeoutMs);
+		if (typeof maxTimer.unref === "function") maxTimer.unref();
+		armIdle();
 		child.stdout?.on("data", (chunk) => {
 			stdout = (stdout + chunk.toString()).slice(-64 * 1024);
+			armIdle();
 		});
 		child.stderr?.on("data", (chunk) => {
 			stderr = (stderr + chunk.toString()).slice(-64 * 1024);
+			armIdle();
 		});
 		child.on("error", (error) => {
 			finish({ exitCode: 127, stdout, stderr: `${stderr}\n${error.message}`.trim(), timedOut });
@@ -767,6 +1124,10 @@ export function createOverlayHandler(options = {}) {
 	const run = options.run ?? ((current, args) => runPackageManager(current.invocation, current.directory, args, options));
 	const readManifest = options.readManifest ?? ((directory) => readJsonFile(join(directory, "package.json")));
 	const installed = options.installed ?? installedVersion;
+	const view = options.view ?? ((current, name, version) => viewPackageManifest(current, name, version, options));
+	const resolveHostVersion = typeof options.hostVersion === "function"
+		? options.hostVersion
+		: () => options.hostVersion ?? hostDshVersion();
 	let busy = false;
 
 	return async function overlayRoute(request, response) {
@@ -840,6 +1201,38 @@ export function createOverlayHandler(options = {}) {
 		}
 		busy = true;
 		try {
+			// The market filters its own targets through DSH's compatibility gate,
+			// but this route talks to pnpm directly and would otherwise install a
+			// version the running DSH refuses to load. Apply the same gate first.
+			const runningHost = resolveHostVersion();
+			if (
+				typeof runningHost === "string" &&
+				parseSemver(runningHost) !== void 0 &&
+				isVersionExempt(current.directory, name, version, runningHost) !== true
+			) {
+				let targetManifest;
+				try {
+					targetManifest = await view(current, name, version);
+				} catch (error) {
+					targetManifest = void 0;
+				}
+				const issue = targetManifest === void 0 ? void 0 : evaluateHostCompatibility(targetManifest, runningHost);
+				if (issue !== void 0) {
+					sendJson(response, 409, {
+						ok: false,
+						code: "incompatible-version",
+						error: `${name}@${version} is incompatible with DSH ${runningHost}: requirements ${JSON.stringify(issue.requirements)}`,
+						hostVersion: runningHost,
+						incompatible: {
+							name,
+							version,
+							runtimeVersion: runningHost,
+							requirements: issue.requirements
+						}
+					});
+					return;
+				}
+			}
 			// `--save-exact` pins what the manifest already declares; the override is
 			// scoped to this one pnpm call (see the header comment).
 			const args = ["add", `${name}@${version}`, "--save-exact"];

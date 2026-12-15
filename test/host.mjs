@@ -17,8 +17,12 @@ import {
 	createOverlayHandler,
 	createRestartHandler,
 	describeOverlayTarget,
+	evaluateHostCompatibility,
+	hostDshVersion,
 	isDesktopHost,
-	restartPlan
+	restartPlan,
+	runPackageManager,
+	satisfiesSemver
 } from "../index.js";
 
 const checks = [];
@@ -299,7 +303,7 @@ const plan = () => ({
 	ok("the directory comes from `dir`", described.directory === "/tmp/p", described.directory);
 	ok("the source says the host published it", described.source === "host", described.source);
 	const legacy = describeOverlayTarget({
-		get: () => ({ packageManager: { command: "/x/pnpm" }, profileDirectory: "/tmp/legacy" })
+		get: () => ({ packageManager: { command: "/x/pnpm", args: [] }, profileDirectory: "/tmp/legacy" })
 	});
 	ok("an older profileDirectory still resolves", legacy.available === true && legacy.directory === "/tmp/legacy", legacy);
 	const bundled = describeOverlayTarget(
@@ -533,6 +537,290 @@ function fakeStreamRequest(method, url, headers, payload) {
 	ok("a concurrent overlay is refused", second.status === 409, second.body);
 	release();
 	await first;
+}
+
+{
+	// A pnpm run that hits the timeout is surfaced as a retryable 504 with the
+	// tail of its output, not a generic 500.
+	const handler = createOverlayHandler({
+		target: overlayTarget,
+		run: async () => ({ exitCode: null, stdout: "Progress: resolved 1, reused 0", stderr: "", timedOut: true })
+	});
+	const timedOut = fakeResponse();
+	await handler(fakeRequest("POST", OVERLAY_PATH, {}, { name: "dsh-better-sidebar", version: "9.0.0" }), timedOut);
+	const body = jsonBody(timedOut);
+	ok("a package manager that times out is a 504", timedOut.status === 504 && body.code === "install-timeout", timedOut.body);
+	ok("the timeout keeps the tail of the output", typeof body.output === "string" && body.output.includes("Progress"), timedOut.body);
+}
+
+/* ------------------------------------------------------------------ */
+/* Host compatibility pre-check                                        */
+/* ------------------------------------------------------------------ */
+{
+	ok("prerelease ranges admit prereleases like DSH", satisfiesSemver("0.3.0-rc.2", ">=0.2.1-rc.5") === true);
+	ok("a 0.2 peer range excludes 0.3.0-rc.2", satisfiesSemver("0.3.0-rc.2", "^0.2.0-0") === false);
+	ok("a two-branch 0.1/0.2 range excludes 0.3.0-rc.2", satisfiesSemver("0.3.0-rc.2", "^0.1.2-rc.1 || ^0.2.0-0") === false);
+	ok("a 0.3 peer range admits 0.3.0-rc.2", satisfiesSemver("0.3.0-rc.2", "^0.3.0-0") === true);
+	ok("a tilde range stops at the next minor", satisfiesSemver("0.3.0-rc.2", "~0.3.0-0") === true && satisfiesSemver("0.4.0", "~0.3.0-0") === false);
+	ok("an x-range covers the whole minor", satisfiesSemver("0.3.9", "0.3") === true && satisfiesSemver("0.4.0", "0.3") === false);
+	ok("a hyphen range is inclusive", satisfiesSemver("0.3.0", "0.2.0 - 0.3.0") === true && satisfiesSemver("0.4.0", "0.2.0 - 0.3.0") === false);
+	ok("an empty range is unmet", satisfiesSemver("0.3.0-rc.2", "") === false);
+	ok("an invalid range cannot be judged", satisfiesSemver("0.3.0-rc.2", "not a range") === void 0);
+
+	ok(
+		"engines.dsh alone decides compatibility",
+		evaluateHostCompatibility({
+			name: "compatible",
+			version: "1.0.0",
+			engines: { dsh: ">=0.2.1-rc.5" },
+			peerDependencies: { "@deepseek-ai/dsh-client-ui": "^0.2.0-0" }
+		}, "0.3.0-rc.2") === void 0
+	);
+	const liquid = evaluateHostCompatibility({
+		name: "dsh-theme-liquid-glass",
+		version: "0.5.0",
+		peerDependencies: {
+			"@deepseek-ai/dsh-client-ui": "^0.2.0-0",
+			"react": "^18.2.0"
+		}
+	}, "0.3.0-rc.2");
+	ok(
+		"dsh peer ranges are evaluated and non-dsh peers ignored",
+		liquid !== void 0 && liquid.requirements["@deepseek-ai/dsh-client-ui"] === "^0.2.0-0" && liquid.requirements.react === void 0,
+		liquid
+	);
+	ok(
+		"workspace peers refer to the running runtime",
+		evaluateHostCompatibility({ name: "a", version: "1.0.0", peerDependencies: { "@deepseek-ai/dsh-client-ui": "workspace:^" } }, "0.3.0-rc.2") === void 0
+	);
+	ok(
+		"a malformed manifest cannot be judged",
+		evaluateHostCompatibility({ name: "a", version: "1.0.0", engines: { dsh: 3 } }, "0.3.0-rc.2") === void 0
+	);
+}
+
+{
+	const files = new Map([
+		["/opt/dsh/package.json", { name: "@deepseek-ai/dsh", version: "0.3.0-rc.2" }],
+		["/tmp/app/Contents/Resources/app.asar/dsh/package.json", { name: "@deepseek-ai/dsh-desktop-runtime", version: "0.3.0-rc.2" }],
+		[
+			"/tmp/app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh/package.json",
+			{ name: "@deepseek-ai/dsh", version: "0.3.0-rc.2" }
+		],
+		[
+			MAC_EXEC.slice(0, MAC_EXEC.lastIndexOf("/Contents/MacOS/")) + "/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh/package.json",
+			{ name: "@deepseek-ai/dsh", version: "0.3.0-rc.2" }
+		]
+	]);
+	const readJson = (file) => files.get(file);
+	const exists = (file) => files.has(file);
+	ok(
+		"host version is read from DSH_INSTALL_DIR",
+		hostDshVersion({ env: { DSH_INSTALL_DIR: "/opt/dsh" }, scriptPath: "/x/y.js", execPath: "", readJson, exists }) === "0.3.0-rc.2"
+	);
+	ok(
+		"host version is found by walking up from the script",
+		hostDshVersion({
+			env: {},
+			scriptPath: "/tmp/app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js",
+			execPath: "",
+			readJson,
+			exists
+		}) === "0.3.0-rc.2"
+	);
+	ok(
+		"host version is found in the packaged app layout",
+		hostDshVersion({ env: {}, scriptPath: "/x/y.js", execPath: MAC_EXEC, readJson, exists }) === "0.3.0-rc.2"
+	);
+	ok("an unknown host version stays undefined", hostDshVersion({ env: {}, scriptPath: "/x/y.js", execPath: "", readJson, exists }) === void 0);
+}
+
+{
+	let ran = false;
+	const handler = createOverlayHandler({
+		target: overlayTarget,
+		hostVersion: "0.3.0-rc.2",
+		view: async () => ({
+			name: "dsh-better-sidebar",
+			version: "0.31.0",
+			peerDependencies: { "@deepseek-ai/dsh-client-ui": "^0.2.0-0" }
+		}),
+		run: async () => {
+			ran = true;
+			return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+		}
+	});
+	const res = fakeResponse();
+	await handler(fakeRequest("POST", OVERLAY_PATH, {}, { name: "dsh-better-sidebar", version: "0.31.0" }), res);
+	const body = jsonBody(res);
+	ok(
+		"an incompatible target is refused before pnpm",
+		res.status === 409 && body.code === "incompatible-version" && ran === false,
+		res.body
+	);
+	ok(
+		"the refusal names the host version and unmet requirements",
+		body.hostVersion === "0.3.0-rc.2" &&
+			body.incompatible !== void 0 &&
+			body.incompatible.requirements["@deepseek-ai/dsh-client-ui"] === "^0.2.0-0",
+		res.body
+	);
+}
+
+{
+	const runs = [];
+	const handler = createOverlayHandler({
+		target: overlayTarget,
+		hostVersion: "0.3.0-rc.2",
+		view: async () => ({
+			name: "dsh-better-sidebar",
+			version: "0.31.1",
+			peerDependencies: { "@deepseek-ai/dsh-client-ui": "^0.2.0-0" }
+		}),
+		run: async (current, args) => {
+			runs.push(args);
+			const version = args[1].slice(args[1].lastIndexOf("@") + 1);
+			writeProfile(version);
+			writeInstalled(version);
+			return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+		}
+	});
+	writeFileSync(
+		join(overlayDir, "compatibility.json"),
+		JSON.stringify({ "dsh-better-sidebar@0.31.1": ["0.3.0-rc.2"] }, null, 2)
+	);
+	const res = fakeResponse();
+	await handler(fakeRequest("POST", OVERLAY_PATH, {}, { name: "dsh-better-sidebar", version: "0.31.1" }), res);
+	ok("an exempted incompatible version installs", res.status === 200 && jsonBody(res).ok === true && runs.length === 1, res.body);
+	rmSync(join(overlayDir, "compatibility.json"), { force: true });
+}
+
+{
+	const runs = [];
+	const handler = createOverlayHandler({
+		target: overlayTarget,
+		hostVersion: "0.3.0-rc.2",
+		view: async () => void 0,
+		run: async (current, args) => {
+			runs.push(args);
+			const version = args[1].slice(args[1].lastIndexOf("@") + 1);
+			writeProfile(version);
+			writeInstalled(version);
+			return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+		}
+	});
+	const res = fakeResponse();
+	await handler(fakeRequest("POST", OVERLAY_PATH, {}, { name: "dsh-better-sidebar", version: "0.31.2" }), res);
+	ok("an unreadable target manifest does not block the install", res.status === 200 && runs.length === 1, res.body);
+}
+
+{
+	let viewed = 0;
+	let ran = false;
+	const handler = createOverlayHandler({
+		target: overlayTarget,
+		hostVersion: () => void 0,
+		view: async () => {
+			viewed += 1;
+			return { peerDependencies: { "@deepseek-ai/dsh-client-ui": "^0.2.0-0" } };
+		},
+		run: async (current, args) => {
+			ran = true;
+			const version = args[1].slice(args[1].lastIndexOf("@") + 1);
+			writeProfile(version);
+			writeInstalled(version);
+			return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+		}
+	});
+	const res = fakeResponse();
+	await handler(fakeRequest("POST", OVERLAY_PATH, {}, { name: "dsh-better-sidebar", version: "0.31.3" }), res);
+	ok("an unknown host version skips the compatibility check", res.status === 200 && viewed === 0 && ran === true, res.body);
+}
+
+/* ------------------------------------------------------------------ */
+/* runPackageManager: idle timeout vs hard ceiling                     */
+/* ------------------------------------------------------------------ */
+// A fake child whose stdout/stderr we drive by hand; no real process ever runs.
+const fakeChild = () => {
+	const child = new EventEmitter();
+	child.stdout = new EventEmitter();
+	child.stderr = new EventEmitter();
+	child.kill = () => true;
+	return child;
+};
+
+// The install timers are unref'd (so a pending install never pins the process
+// alive in production); a test awaiting one must hold a ref'd handle itself.
+const keepAlive = async (promise) => {
+	const hold = setTimeout(() => {}, 10_000);
+	try {
+		return await promise;
+	} finally {
+		clearTimeout(hold);
+	}
+};
+
+{
+	// 1) Silence past the idle window abandons a hung install as a timeout.
+	let child;
+	const killed = [];
+	const result = await keepAlive(runPackageManager({ command: "/x/pnpm", args: [] }, "/tmp", [], {
+		idleTimeoutMs: 40,
+		maxTimeoutMs: 5000,
+		spawn: () => {
+			child = fakeChild();
+			child.kill = (signal) => {
+				killed.push(signal);
+				setTimeout(() => child.emit("close", null), 0);
+				return true;
+			};
+			return child;
+		}
+	}));
+	ok("a silent install is abandoned as a timeout", result.timedOut === true && killed.includes("SIGTERM"), result);
+}
+
+{
+	// 2) Steady progress keeps a slow-but-alive install from being killed.
+	let child;
+	const result = await keepAlive(runPackageManager({ command: "/x/pnpm", args: [] }, "/tmp", [], {
+		idleTimeoutMs: 80,
+		maxTimeoutMs: 5000,
+		spawn: () => {
+			child = fakeChild();
+			let ticks = 0;
+			const ticker = setInterval(() => {
+				child.stdout.emit("data", Buffer.from(`Progress ${ticks++}`));
+				if (ticks >= 5) {
+					clearInterval(ticker);
+					child.emit("close", 0);
+				}
+			}, 15);
+			return child;
+		}
+	}));
+	ok("continuous progress keeps a slow install alive", result.timedOut === false && result.exitCode === 0, result);
+}
+
+{
+	// 3) A package manager that never stops talking is still capped.
+	let child;
+	let ticker;
+	const result = await keepAlive(runPackageManager({ command: "/x/pnpm", args: [] }, "/tmp", [], {
+		idleTimeoutMs: 1000,
+		maxTimeoutMs: 50,
+		spawn: () => {
+			child = fakeChild();
+			child.kill = () => {
+				clearInterval(ticker);
+				setTimeout(() => child.emit("close", null), 0);
+				return true;
+			};
+			ticker = setInterval(() => child.stdout.emit("data", Buffer.from(".")), 10);
+			return child;
+		}
+	}));
+	ok("the hard ceiling ends an install that never stops talking", result.timedOut === true, result);
 }
 rmSync(overlayDir, { recursive: true, force: true });
 

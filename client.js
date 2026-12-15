@@ -83,6 +83,7 @@ window.__ModuleLoader__.load({
 				"plugins.updating": "正在更新…",
 				"plugins.installed": "已更新到 {version}",
 				"plugins.failed": "失败：{reason}",
+				"plugins.incompatible": "与当前 DSH 版本不兼容",
 				"plugins.lost": "更新记录已失效（插件市场在更新过程中重新加载），未能确认安装结果；请重新检查后再试。",
 				"plugins.busyNote": "插件市场一直在忙（另一个更新尚未结束），请稍后点「重试失败项」。",
 				"plugins.waiting": "等待其他更新结束…",
@@ -183,6 +184,7 @@ window.__ModuleLoader__.load({
 				"plugins.updating": "Updating…",
 				"plugins.installed": "Updated to {version}",
 				"plugins.failed": "Failed: {reason}",
+				"plugins.incompatible": "Incompatible with this DSH version",
 				"plugins.lost": "The update record was lost (the plugin market reloaded mid-update), so the result could not be confirmed. Check again and retry.",
 				"plugins.busyNote": "The plugin market stayed busy (another update is still running). Retry the failed ones in a moment.",
 				"plugins.waiting": "Waiting for another update to finish…",
@@ -824,6 +826,18 @@ window.__ModuleLoader__.load({
 				};
 			}
 			if (maturityHold(body.code, body.error)) return { status: "pending", code: "RELEASE_TOO_FRESH", error: body.error };
+			if (body.code === "incompatible-version") {
+				return {
+					status: "failed",
+					code: "incompatible-version",
+					error: typeof body.error === "string" && body.error !== ""
+						? body.error
+						: "incompatible with this DSH version",
+					retryable: false,
+					incompatible: body.incompatible,
+					hostVersion: typeof body.hostVersion === "string" ? body.hostVersion : void 0
+				};
+			}
 			if (res.status === 404 || res.status === 501) {
 				return {
 					status: "blocked",
@@ -1681,11 +1695,13 @@ window.__ModuleLoader__.load({
 							stateTitle = result.error;
 							tone = "warn";
 						} else if (result.status === "failed") {
-							const reason = typeof result.reasonKey === "string"
-								? t(result.reasonKey)
-								: result.error === void 0
-									? "?"
-									: result.error;
+							const reason = result.code === "incompatible-version"
+								? t("plugins.incompatible")
+								: typeof result.reasonKey === "string"
+									? t(result.reasonKey)
+									: result.error === void 0
+										? "?"
+										: result.error;
 							stateText = t("plugins.failed", { reason });
 							stateTitle = result.error;
 							tone = "error";
@@ -1766,15 +1782,19 @@ window.__ModuleLoader__.load({
 						stateText = t("held.forcing");
 						stateTitle = t("held.forcing");
 					} else if (failure !== void 0) {
-						const reason = failure.hostStale === true
-							? t("held.forceStale")
-							: failure.manual === true
-								? t("held.forceManual", { target: failure.target === void 0 ? row.name : failure.target })
-								: failure.error === void 0 ? "?" : failure.error;
+						const reason = failure.code === "incompatible-version"
+							? t("plugins.incompatible")
+							: failure.hostStale === true
+								? t("held.forceStale")
+								: failure.manual === true
+									? t("held.forceManual", { target: failure.target === void 0 ? row.name : failure.target })
+									: failure.error === void 0 ? "?" : failure.error;
 						stateText = failure.refused === true
 							? t("held.forceRefused", { reason })
 							: t("held.forceFailed", { reason });
-						stateTitle = stateText;
+						stateTitle = failure.code === "incompatible-version" && typeof failure.error === "string"
+							? failure.error
+							: stateText;
 					}
 					return h(
 						"li",
